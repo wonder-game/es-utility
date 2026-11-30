@@ -1907,6 +1907,41 @@ if ( ! function_exists('is_stress_test')) {
     }
 }
 
+if ( ! function_exists('pres_forward')) {
+    /**
+     * dev/压测环境把本来要发给云商的参数转投到联调地址（config 的 PRES_URL），不调真实云商（短信、实名等按次收费）
+     * 用 GET 提交；不重试、不抛异常：转投失败只记日志，不能影响业务流程，也不该让队列以为发送失败
+     *
+     * 返回 true 表示已处理，调用方直接按成功返回、不再调真实云商：
+     *  - 正式环境：false
+     *  - 压测环境：true（没配 PRES_URL 时只是不转投）
+     *  - dev 环境：配了 PRES_URL 为 true；没配时由 $devFallback 决定，
+     *    true 回退真实云商（如实名，避免联调时真名校验被静默跳过），false 同样直接按成功处理（如短信）
+     *
+     * @param string $tag 标识哪个功能、哪家云商，用于限频日志的 key，如 sms_tencent
+     * @param array $params 本来要发给云商的参数
+     * @param bool $devFallback dev 环境没配 PRES_URL 时是否回退真实云商
+     * @return bool
+     */
+    function pres_forward(string $tag, array $params, bool $devFallback = false): bool
+    {
+        $stress = is_stress_test();
+        if ( ! $stress && ! is_env('dev')) {
+            return false;
+        }
+        $url = config('PRES_URL');
+        if ( ! $url) {
+            return $stress || ! $devFallback;
+        }
+        try {
+            hcurl($url, $params, 'get', [], ['retryTimes' => 0, 'throw' => false]);
+        } catch (\Throwable $e) {
+            trace_limit("pres_forward_$tag", "转投 PRES_URL 失败 [$tag]：{$e->getMessage()}", 'error');
+        }
+        return true;
+    }
+}
+
 if ( ! function_exists('trace_limit')) {
     /**
      * 限频日志：同一 $key 在本进程内 $interval 秒内只写一次，期间被省略的条数附在下一条日志里
