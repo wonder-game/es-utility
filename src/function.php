@@ -1011,7 +1011,6 @@ if ( ! function_exists('lan_sign')) {
 if ( ! function_exists('lan_sign_verify')) {
     /**
      * 内网 API 的 md5 验签，与 lan_sign 配对
-     * 同时兼容旧规则 md5(encry . time . apikey)，调用方还没升级时也能通过
      * @param array|null $params 调用方传来的原始参数（含 sign），不传则取当前请求的 request_raw_params()
      * @param string $key 指定密钥，空则取 config('ENCRYPT.apikey')
      * @return bool
@@ -1026,14 +1025,7 @@ if ( ! function_exists('lan_sign_verify')) {
         if ( ! is_string($sign) || $sign === '') {
             return false;
         }
-        if (hash_equals(lan_sign($params, $key), $sign)) {
-            return true;
-        }
-
-        // 旧规则：只签了 encry 和 time，业务参数被改了也校验不出来
-        // TODO 调用方全部升级到 lan_sign 后删掉
-        $old = md5(($params['encry'] ?? '') . ($params['time'] ?? '') . ($key ?: config('ENCRYPT.apikey')));
-        return hash_equals($old, $sign);
+        return hash_equals(lan_sign($params, $key), $sign);
     }
 }
 
