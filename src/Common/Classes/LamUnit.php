@@ -66,7 +66,7 @@ class LamUnit
     {
         $method = $request->getMethod();
         $params = $method == 'GET' ? $request->getQueryParams() : $request->getParsedBody();
-        if (is_array($array)) {
+        if (is_array($array) && $params) {
             if ($merge) {
                 $params = $array + $params;
             } else {
@@ -74,7 +74,7 @@ class LamUnit
             }
         }
 
-        $params = array_merge($params, $extend);
+        $params && $params = array_merge($params, $extend);
 
         if ($unset) {
             is_array($unset) or $unset = explode(',', $unset);
