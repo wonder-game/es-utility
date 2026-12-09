@@ -68,6 +68,7 @@ trait BaseControllerTrait
         $this->get = $this->request()->getQueryParams();
 
         $post = $this->request()->getParsedBody();
+        // 兜底，有些接口可能是以 JSON 请求体提交的
         if (empty($post)) {
             $post = $this->json();
         }
