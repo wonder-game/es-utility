@@ -58,21 +58,19 @@ class ServerTuning
         $cfg = config('HTTP_POOL') ?: [];
         $getObjectTimeout = floatval($cfg['getObjectTimeout'] ?? 1.0);
 
-        foreach ($cfg['redis'] ?? [] as $name => $max) {
-            $pool = RedisPool::getInstance()->getPool($name);
-            if ($pool && $max > 0) {
-                self::limitPool($pool->getConfig(), $max, $getObjectTimeout);
-            }
+        // 配置值为整数时只设上限；为数组时可同时指定常驻连接数，如 ['max' => 256, 'min' => 32]
+        foreach ($cfg['redis'] ?? [] as $name => $limit) {
+            ($pool = RedisPool::getInstance()->getPool($name)) && self::limitPool($pool->getConfig(), $limit, $getObjectTimeout);
         }
 
-        foreach ($cfg['mysql'] ?? [] as $name => $max) {
+        foreach ($cfg['mysql'] ?? [] as $name => $limit) {
             $connection = DbManager::getInstance()->getConnection($name);
             if ( ! $connection) {
                 continue;
             }
             /** @var \EasySwoole\ORM\Db\Config $config */
             $config = $connection->getConfig();
-            $max > 0 && self::limitPool($config, $max, $getObjectTimeout);
+            self::limitPool($config, $limit, $getObjectTimeout);
             empty($cfg['mysqlTimeout']) or $config->setTimeout(intval($cfg['mysqlTimeout']));
         }
 
@@ -125,16 +123,24 @@ class ServerTuning
 
     /**
      * @param \EasySwoole\Pool\Config $config
-     * @param int $max
+     * @param int|array $limit 整数为上限；数组为 ['max' => 上限, 'min' => 常驻连接数]
      * @param float $getObjectTimeout
      */
-    protected static function limitPool($config, int $max, float $getObjectTimeout)
+    protected static function limitPool($config, $limit, float $getObjectTimeout)
     {
-        // minObjectNum 必须小于 maxObjectNum
+        $max = intval(is_array($limit) ? ($limit['max'] ?? 0) : $limit);
+        if ($max <= 0) {
+            return;
+        }
+        // 框架的 setter 要求 minObjectNum 始终小于 maxObjectNum：先把 min 压到新上限以下，再改 max
         if ($config->getMinObjectNum() >= $max) {
             $config->setMinObjectNum(max(0, $max - 1));
         }
         $config->setMaxObjectNum($max);
+        // 常驻连接数：预热阶段的 keepMin 按此值预建，空闲回收也不会低于该值，流量突增时不用现场大量建连
+        if (is_array($limit) && isset($limit['min'])) {
+            $config->setMinObjectNum(min(max(0, intval($limit['min'])), $max - 1));
+        }
         $config->setGetObjectTimeout($getObjectTimeout);
     }
 }
