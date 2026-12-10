@@ -65,10 +65,19 @@ class LamUnit
     static public function withParams(Request $request, $array = [], $merge = true, $unset = '', $extend = [])
     {
         $method = $request->getMethod();
-        $params = $method == 'GET'
-            ? $request->getQueryParams()
-            // 兜底，有些接口可能是以 JSON 请求体提交的
-            : ($request->getParsedBody() ?: json_decode($request->getBody()->__toString(), true));
+        if ($method == 'GET') {
+            $params = $request->getQueryParams();
+        } else {
+            $params = $request->getParsedBody();
+            if ( ! is_array($params)) {
+                $params = [];
+            }
+            // JSON 请求体兜底，注意 json_decode 失败返回 null
+            if ( ! $params) {
+                $json = json_decode($request->getBody()->__toString(), true);
+                $params = is_array($json) ? $json : [];
+            }
+        }
 
         if ($params && is_array($array)) {
             if ($merge) {
