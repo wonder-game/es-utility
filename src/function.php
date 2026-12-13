@@ -1213,7 +1213,9 @@ if ( ! function_exists('redis_list_push')) {
         $cn = min($clusterNumber ?: 0, $clusterNumberWrite ?: 0);
         if ($cn > 0) {
             mt_srand();
-            $index = mt_rand(-1, $cn);
+            // 在 $key、$key.1 ～ $key.N 这 N+1 个分片里均匀随机，不写 $key.0
+            // 原来是 mt_rand(-1, $cn)：-1 和 0 都落到 $key，$key 拿到的写入量是其他分片的 2 倍
+            $index = mt_rand(0, $cn);
             $index > 0 && $key .= ".$index";
         }
 
@@ -1225,8 +1227,9 @@ if ( ! function_exists('redis_list_push')) {
 if ( ! function_exists('redis_list_keys')) {
     /**
      * redis队列的全部分片key，与 redis_list_push 配对：push 随机写入其中一个，读取时要遍历全部
+     * 不含 $key.0：redis_list_push 从来不写它，原来每轮出队都对它白白 LPOP 一次
      * @param string $key
-     * @return array [$key, "$key.0", ..., "$key.N"]
+     * @return array [$key, "$key.1", ..., "$key.N"]
      */
     function redis_list_keys(string $key): array
     {
@@ -1234,7 +1237,7 @@ if ( ! function_exists('redis_list_keys')) {
         $cn = max(config('QUEUE.clusterNumber') ?: 0, config('QUEUE.clusterNumberWrite') ?: 0);
         $list = [$key];
         if ($cn > 0) {
-            for ($i = 0; $i <= $cn; ++$i) {
+            for ($i = 1; $i <= $cn; ++$i) {
                 $list[] = "$key.$i";
             }
         }

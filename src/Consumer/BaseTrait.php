@@ -20,7 +20,7 @@ trait BaseTrait
      * 'class' => \App\Consumer\Login::class,         // 运行类
      * 'psnum' => 1,                                  // 进程数, 默认1个
      * 'queue' => 'queue_login',                  // 监听的redis队列名
-     * 'tick' => 1000,                                // 多久运行一次，单位毫秒, 默认1000毫秒
+     * 'tick' => 1000,                                // 多久运行一次，单位毫秒, 默认1000毫秒；也可配 [300, 800]，每个进程在范围内随机取一个，见 tickMs()
      * 'limit' => 200,                                // 单次出队列的阈值, 默认200
      * 'pool' => 'default'                            // redis连接池名称
      * 'json' => false                                // 是否需要json_decode
@@ -102,6 +102,35 @@ trait BaseTrait
     }
 
     /**
+     * 本进程的出队间隔（毫秒），子类自己 addTick 时也应通过它取 tick
+     * tick 配整数：固定间隔，与原来一致；
+     * 配数组 [最小值, 最大值]：每个进程在范围内随机取一个，之后固定不变，同一项的多个进程、多台机器的出队时刻自然错开
+     * 结果写回 $this->args['tick']，本进程内之后再读都是同一个整数
+     * @param int $default 没配 tick 时的默认值
+     * @return int
+     */
+    protected function tickMs(int $default = 1000): int
+    {
+        $tick = $this->args['tick'] ?? $default;
+        if (is_array($tick)) {
+            $range = array_map('intval', array_values($tick));
+            if ($range) {
+                // 两个值写反了也照样用；只有一个值时就是固定间隔
+                $min = max(1, min($range));
+                $max = max($min, max($range));
+                // 用 random_int：mt_rand 的种子在 fork 前就定了的话，各进程会抽到同一个数，等于没错开
+                $tick = random_int($min, $max);
+            } else {
+                $tick = $default;
+            }
+        }
+        // Swoole 定时器最小 1 毫秒
+        $tick = max(1, intval($tick));
+        $this->args['tick'] = $tick;
+        return $tick;
+    }
+
+    /**
      * EasySwoole自定义进程入口
      * @return void|bool
      */
@@ -124,7 +153,7 @@ trait BaseTrait
         // 本进程上一轮是否还在跑
         $running = false;
 
-        $this->addTick($this->args['tick'] ?? 1000, function () use ($queues, $limit, $json, &$running) {
+        $this->addTick($this->tickMs(1000), function () use ($queues, $limit, $json, &$running) {
 
             // 上一轮还没跑完（consume 里同步调外部服务、积压大）就跳过这一轮：
             // Swoole 定时器到点就再起一轮，不判断的话每轮各占一条 Redis 连接，并发会越叠越高，
