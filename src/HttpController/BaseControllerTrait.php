@@ -39,6 +39,14 @@ trait BaseControllerTrait
 
     private $langsConstants = [];
 
+    /**
+     * 语言常量表的进程级缓存：dictionary 类名 => 常量数组
+     * 反射结果在进程生命周期内不会变化，缓存后每个控制器类只在首次请求反射一次，
+     * 不再每次 new 控制器对象都跑一遍 ReflectionClass::getConstants()
+     * @var array
+     */
+    private static $langsConstantsCache = [];
+
     protected $actionNotFoundPrefix = '_';
 
     /**
@@ -97,8 +105,13 @@ trait BaseControllerTrait
             $appLanguage = '\\App\\Common\\Languages\\Dictionary';
             $dictionary = class_exists($appLanguage) ? $appLanguage : Dictionary::class;
         }
-        $objClass = new \ReflectionClass($dictionary);
-        $this->langsConstants = $objClass->getConstants();
+
+        // 同一 dictionary 类在同一进程内的常量表固定不变，只反射一次；
+        // 用 array_key_exists 而不是 isset 兜底：常量表为空数组时也不重复反射
+        if ( ! array_key_exists($dictionary, self::$langsConstantsCache)) {
+            self::$langsConstantsCache[$dictionary] = (new \ReflectionClass($dictionary))->getConstants();
+        }
+        $this->langsConstants = self::$langsConstantsCache[$dictionary];
     }
 
     protected function getLanguageConstants()
