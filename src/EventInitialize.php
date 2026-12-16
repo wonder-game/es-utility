@@ -165,7 +165,8 @@ class EventInitialize extends SplBean
         }
         foreach ($config as $mname => $mvalue) {
             DbManager::getInstance()->addConnection(
-                new \EasySwoole\ORM\Db\Connection(new \EasySwoole\ORM\Db\Config($mvalue)),
+                // 用带连接名的连接类：建连失败的异常消息里能看出是哪个池（sdk/log/admin...）连不上，见 MysqlPool::createObject()
+                new \WonderGame\EsUtility\Common\Classes\MysqlConnection(new \EasySwoole\ORM\Db\Config($mvalue), $mname),
                 $mname
             );
         }
