@@ -23,6 +23,7 @@ use Swoole\Timer;
  * 处理流程：
  *  - consume() 不等结果，每条放进独立协程处理：BaseTrait 是逐条串行调用，同步处理的话每条都要等外部服务返回
  *    配置里有 concurrency 时，本进程同时在途最多这么多条；名额满时 consume() 阻塞，BaseTrait 不叠加轮次，等于背压
+ *    配置里有 rate 时，本进程平均每秒最多取出这么多条，出队本身就限速了（见 pace()）
  *  - 排队超过 Queue::ttl() 秒的丢弃
  *  - handle() 返回 false：放回队尾（按分片规则），下次取出（至少隔 1 秒）再处理，最多 Queue::maxRounds() 轮
  *  - 每秒续心跳、写统计；全集群每 5 秒巡检一次积压、每分钟汇总一次；启动时检查一次配置
@@ -39,6 +40,12 @@ trait ConsumerTrait
 
     /** @var Channel|null 并发名额，配置了 concurrency 才有 */
     protected $slots;
+
+    /** @var float 本进程平均每秒最多取出的条数，0 不限，见 pace() */
+    protected $rate = 0.0;
+
+    /** @var float 下一次允许取出的时间点（microtime） */
+    protected $nextAt = 0.0;
 
     /** @var string 本进程在心跳里的标识 */
     protected $member = '';
@@ -97,6 +104,8 @@ trait ConsumerTrait
         /* @var AbstractProcess $this */
         $concurrency = intval($this->getArg()['concurrency'] ?? 0);
         $concurrency > 0 && $this->slots = new Channel($concurrency);
+        // 出队限速，0 不限；子类可在 init() 里按业务配置覆盖（如按云商 qps 之和均摊）
+        $this->rate = floatval($this->getArg()['rate'] ?? 0);
         $this->member = (config('SERVNAME') ?: gethostname()) . '#' . getmypid();
         // 统计在 Redis 里、全集群共用，启动前一分钟也补汇总一次（整体重启时那一分钟没人汇总），重复的由锁去掉
         $this->reported = date('YmdHi', time() - 120);
@@ -128,6 +137,8 @@ trait ConsumerTrait
             $Queue::requeue($redis, $data, true);
             return;
         }
+        // 全集群出队速率按外部服务的容量均摊，在这里同步等：出队节奏由 pace() 定，不会往协程里堆
+        $this->pace();
         // 名额满时在这里等，BaseTrait 本轮出队也随之暂停
         $this->slots && $this->slots->push(1);
         ++$this->sending;
@@ -142,6 +153,25 @@ trait ConsumerTrait
                 $this->slots && $this->slots->pop();
             }
         });
+    }
+
+    /**
+     * 出队限速：本进程平均每秒最多取 $rate 条（rate 为 0 不限）
+     * 按固定间隔均匀铺开，不在整秒处一次性放出一批；空闲后不补发（停期间攒下的额度作废）
+     * 在 consume() 里同步等，BaseTrait 的本轮出队随之暂停，实现背压
+     */
+    protected function pace()
+    {
+        if ($this->rate <= 0) {
+            return;
+        }
+        $now = microtime(true);
+        if ($this->nextAt > $now) {
+            // Swoole 定时器按毫秒调度、还会略早唤醒：向上取到整毫秒，宁可略慢也别超速
+            Coroutine::sleep(ceil(($this->nextAt - $now) * 1000) / 1000);
+            $now = microtime(true);
+        }
+        $this->nextAt = $now + 1 / $this->rate;
     }
 
     /**

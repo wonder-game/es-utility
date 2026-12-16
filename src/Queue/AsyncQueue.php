@@ -345,7 +345,7 @@ abstract class AsyncQueue
      * 记下本分钟最大积压、最长等待，等待超过 CFG.alarm_wait 秒告警，清理失联进程的心跳
      * 并判断是否排不下，写入 busy 标记供调用方拒绝新请求：
      *  - 最早的任务已经等了 CFG.queue_wait 秒（默认 30）：处理跟不上，再入队多半也会排到过期
-     *  - 排队数达到 CFG.queue_max（默认 20 万，0 为不限）：防持续刷量把 Redis 撑爆
+     *  - 排队数达到 CFG.queue_max（默认 60 万，0 为不限）：防持续刷量把 Redis 撑爆
      * @param Redis $Redis
      */
     public static function monitor(Redis $Redis)
@@ -358,7 +358,7 @@ abstract class AsyncQueue
         $snap = static::snapshot($Redis);
 
         $maxWait = intval($cfg['queue_wait'] ?? 30);
-        $maxLen = intval($cfg['queue_max'] ?? 200000);
+        $maxLen = intval($cfg['queue_max'] ?? 600000);
         if (($maxWait > 0 && $snap['wait'] > $maxWait) || ($maxLen > 0 && $snap['len'] >= $maxLen)) {
             // 10 秒过期：消费进程都挂了、没人再巡检时，标记自己消失，不会一直拒绝
             $Redis->set(static::key('busy'), 1, ['EX' => 10]);
