@@ -68,6 +68,16 @@ abstract class AsyncQueue
     }
 
     /**
+     * 队列积压时调用方是否应拒绝新任务（如验证码有有效期，排太久的验证码没意义）
+     * 不走拒绝逻辑的队列（如实名没有时效要求，任何时候都要入队）返回 false
+     * @return bool
+     */
+    public static function rejectWhenBusy(): bool
+    {
+        return true;
+    }
+
+    /**
      * 失败后最多处理几轮（含第一次）
      * 不宜多：号码、证件错误这类失败重试也没用，列表写法 ['Tencent', 'Tencent', …] 每轮会失败两次，
      * 三轮就够 Breaker::FAILS 把正常的云商熔断
@@ -343,7 +353,7 @@ abstract class AsyncQueue
     /**
      * 积压巡检：每 5 秒全集群只有一个消费进程执行（抢锁）
      * 记下本分钟最大积压、最长等待，等待超过 CFG.alarm_wait 秒告警，清理失联进程的心跳
-     * 并判断是否排不下，写入 busy 标记供调用方拒绝新请求：
+     * 并判断是否排不下，写入 busy 标记供调用方拒绝新请求（rejectWhenBusy() 为 false 的队列不写）：
      *  - 最早的任务已经等了 CFG.queue_wait 秒（默认 30）：处理跟不上，再入队多半也会排到过期
      *  - 排队数达到 CFG.queue_max（默认 60 万，0 为不限）：防持续刷量把 Redis 撑爆
      * @param Redis $Redis
@@ -359,7 +369,8 @@ abstract class AsyncQueue
 
         $maxWait = intval($cfg['queue_wait'] ?? 30);
         $maxLen = intval($cfg['queue_max'] ?? 600000);
-        if (($maxWait > 0 && $snap['wait'] > $maxWait) || ($maxLen > 0 && $snap['len'] >= $maxLen)) {
+        $reject = static::rejectWhenBusy();
+        if ($reject && (($maxWait > 0 && $snap['wait'] > $maxWait) || ($maxLen > 0 && $snap['len'] >= $maxLen))) {
             // 10 秒过期：消费进程都挂了、没人再巡检时，标记自己消失，不会一直拒绝
             $Redis->set(static::key('busy'), 1, ['EX' => 10]);
         } else {
@@ -380,8 +391,11 @@ abstract class AsyncQueue
         $alarmWait = intval($cfg['alarm_wait'] ?? 10);
         if ($alarmWait > 0 && $snap['wait'] >= $alarmWait) {
             $ttl = static::ttl();
+            $limit = $reject
+                ? "超过 {$maxWait} 秒新请求会被拒"
+                : '任务不会过期，新请求仍会入队，请关注消费进度';
             static::alarm($Redis, 'backlog', static::TITLE . "排队积压，最早一条已等 {$snap['wait']} 秒"
-                . "（超过 {$maxWait} 秒新请求会被拒" . ($ttl > 0 ? "，超过 {$ttl} 秒的不再处理" : '') . '）。'
+                . "（{$limit}" . ($ttl > 0 ? "，超过 {$ttl} 秒的不再处理" : '') . '）。'
                 . '请检查云商是否变慢、消费进程数（psnum）是否够用', $snap, static::stat($Redis, $minute));
         }
     }

@@ -55,6 +55,62 @@ class CloudRouter
     }
 
     /**
+     * driver 配置里启用的云商名（去重）
+     * 列表写法取值、权重写法取键，与 order() 的写法判断保持一致
+     * @param array|string $drivers
+     * @return array
+     */
+    public static function clouds($drivers): array
+    {
+        $drivers = (array)$drivers;
+        $clouds = array_values($drivers) === $drivers ? $drivers : array_keys($drivers);
+        return array_values(array_unique($clouds));
+    }
+
+    /**
+     * 云商 qps 配置求和：driver 里启用的云商各自 qps 之和
+     * @param array|string $drivers
+     * @param callable $qpsOf function(string $cloud): int
+     * @return int
+     */
+    public static function qpsSum($drivers, callable $qpsOf): int
+    {
+        $total = 0;
+        foreach (self::clouds($drivers) as $cloud) {
+            $total += intval($qpsOf($cloud));
+        }
+        return $total;
+    }
+
+    /**
+     * 按 qps 自动分配首发权重的云商尝试顺序
+     *  - 列表写法：以各家 qps 作为权重加权随机选首发，失败后在剩下的里继续按权重选；
+     *    有云商没配 qps（0）或各家 qps 相同：整组等权重，保持 driver 里的顺序（不做随机）
+     *  - 权重写法：显式指定的权重优先，原样使用
+     * @param array|string $drivers
+     * @param callable $qpsOf function(string $cloud): int 取云商的 qps 配置
+     * @return array
+     */
+    public static function orderByQps($drivers, callable $qpsOf): array
+    {
+        $drivers = (array)$drivers;
+        if ($drivers && array_values($drivers) === $drivers) {
+            $weights = [];
+            foreach ($drivers as $cloud) {
+                $weights[$cloud] = intval($qpsOf($cloud));
+            }
+            // 全都有 qps 才按 qps 分；缺一个就整组等权重
+            in_array(0, $weights, true) && $weights = array_fill_keys($drivers, 1);
+            // 权重都一样（都没配 qps，或配额相同）：保持 driver 里的顺序，不做随机
+            if (count(array_unique($weights)) === 1) {
+                return self::order($drivers);
+            }
+            $drivers = $weights;
+        }
+        return self::order($drivers);
+    }
+
+    /**
      * 按 order() 的顺序调用，$call 返回 true 即停止
      * 熔断中（本进程内连续失败，见 Breaker）或本秒超 qps 的云商排到最后，其他云商都失败了再拿来兜底
      * @param array $order order() 的结果
