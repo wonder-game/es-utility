@@ -5,7 +5,6 @@ namespace WonderGame\EsUtility\Common\Classes;
 use EasySwoole\Mysqli\Config as MysqlConfig;
 use EasySwoole\ORM\Db\Config;
 use EasySwoole\ORM\Db\MysqlPool as BaseMysqlPool;
-use EasySwoole\ORM\Db\MysqliClient;
 use EasySwoole\ORM\Exception\Exception;
 
 /**
@@ -44,7 +43,7 @@ class MysqlPool extends BaseMysqlPool
     {
         /** @var Config $config */
         $config = $this->getConfig();
-        $client = new MysqliClient(new MysqlConfig($config->toArray()));
+        $client = new MysqlClient(new MysqlConfig($config->toArray()));
         if ($client->connect()) {
             $client->__lastPingTime = 0;
             return $client;
