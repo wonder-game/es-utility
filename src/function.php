@@ -519,8 +519,18 @@ if ( ! function_exists('verify_token')) {
         $header or $header = $request->getHeaders();
         // jwt所在的key
         $jk = config('ENCRYPT.jwtkey');
-        // 有些功能需求要靠url带上所有用户信息。 所以这里改成如果从header拿不到则会尝试取get参数的
-        if ( ! $token = $header[$jk][0] ?? $request->getQueryParam($jk)) {
+        // 优先 header；老客户端可能只能用 GET 传 token，需要兼容
+        $token = $header[$jk][0] ?? null;
+        if ( ! $token) {
+            // 后台模块默认禁止 URL 带 token（会进访问日志和 Referer）；其它模块默认保持兼容
+            // 可用 config('ENCRYPT.jwt_query') 显式开启/关闭
+            $allowQuery = config('ENCRYPT.jwt_query');
+            if ($allowQuery === null) {
+                $allowQuery = ! (defined('APP_MODULE') && APP_MODULE === 'admin');
+            }
+            $allowQuery && $token = $request->getQueryParam($jk);
+        }
+        if ( ! $token) {
             throw new HttpParamException('缺少token', Code::CODE_BAD_REQUEST);
         }
         if ( ! $key) {
@@ -1145,7 +1155,29 @@ if ( ! function_exists('lan_sign_verify')) {
         if ( ! is_string($sign) || $sign === '') {
             return false;
         }
-        return hash_equals(lan_sign($params, $key), $sign);
+        // 时间戳校验，防重放：只认 300 秒内的签名
+        $time = $params['time'] ?? null;
+        if ( ! is_numeric($time) || abs(time() - (int)$time) > 300) {
+            return false;
+        }
+        if ( ! hash_equals(lan_sign($params, $key), $sign)) {
+            return false;
+        }
+        // 带 nonce 的请求只允许使用一次；Redis 不可用时退回时间戳校验，不阻断业务
+        $nonce = $params['nonce'] ?? '';
+        if (is_string($nonce) && $nonce !== '') {
+            try {
+                $passed = RedisPool::invoke(function (Redis $redis) use ($nonce) {
+                    return (bool)$redis->set('lan_sign_nonce:' . md5($nonce), 1, ['NX', 'EX' => 600]);
+                }, 'default');
+                if ( ! $passed) {
+                    return false;
+                }
+            } catch (\Throwable $e) {
+                // ignore
+            }
+        }
+        return true;
     }
 }
 
@@ -1416,11 +1448,16 @@ if ( ! function_exists('request_lan_api')) {
         // 参数加密
         switch (strtolower($encry)) {
             case 'rsa':
-                // es-utility里默认有验证rsa的（仅验签，没做阻拦）
+                // 明文里带签名、时间戳和随机串，接收方解密后必须校验，防止只用公钥加密伪造报文
                 $openssl = LamOpenssl::getInstance();
+                $payload = $data;
+                $payload['encry'] = 'rsa';
+                $payload['time'] = time();
+                $payload['nonce'] = bin2hex(random_bytes(16));
+                $payload['sign'] = lan_sign($payload);
                 $params = [
                     'encry' => 'rsa',
-                    config('RSA.key') => $openssl->encrypt(json_encode($data))
+                    config('RSA.key') => $openssl->encrypt(json_encode($payload))
                 ];
                 break;
 
@@ -1429,6 +1466,7 @@ if ( ! function_exists('request_lan_api')) {
                 $params = $data + [
                         'encry' => 'md5',
                         'time' => time(),
+                        'nonce' => bin2hex(random_bytes(16)),
                     ];
                 // 验签见 lan_sign_verify
                 $params['sign'] = lan_sign($params);

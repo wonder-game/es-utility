@@ -29,6 +29,10 @@ class Http implements Interfaces
         switch (strtolower($data['encry'] = config('CRONTAB.encry'))) {
             case 'rsa':
                 $openssl = LamOpenssl::getInstance();
+                // 明文里带签名、时间戳和随机串，接收方解密后要校验，防止只用公钥加密伪造报文
+                $data['time'] = time();
+                $data['nonce'] = bin2hex(random_bytes(16));
+                $data['sign'] = lan_sign($data);
                 return [
                     'encry' => $data['encry'],
                     config('RSA.key') => $openssl->encrypt(json_encode($data))

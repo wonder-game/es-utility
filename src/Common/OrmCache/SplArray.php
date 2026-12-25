@@ -72,7 +72,8 @@ trait SplArray
 
             $data = $redis->get($key);
             if ($data !== false && ! is_null($data)) {
-                $slz = unserialize($data);
+                // 只允许反序列化 SplArray，防止 Redis 数据被篡改后触发任意类的 __wakeup/__destruct
+                $slz = unserialize($data, ['allowed_classes' => [\EasySwoole\Spl\SplArray::class]]);
                 if ($slz instanceof \EasySwoole\Spl\SplArray) {
                     return $slz;
                 }

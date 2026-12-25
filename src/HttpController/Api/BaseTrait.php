@@ -16,13 +16,21 @@ trait BaseTrait
 
     protected function _checkRsaSign()
     {
-        $secret = $this->input[config('RSA.key')];
-        if ( ! $secret) {
+        $secret = $this->input[config('RSA.key')] ?? '';
+        if ( ! is_string($secret) || $secret === '') {
             return false;
         }
         $data = LamOpenssl::getInstance()->decrypt($secret);
-        $this->rsa = json_decode($data, true);
-        return is_array($this->rsa);
+        $payload = is_string($data) ? json_decode($data, true) : null;
+        if ( ! is_array($payload)) {
+            return false;
+        }
+        // 公钥随客户端分发，任何人都能用公钥加密伪造报文；解密后必须再校验带 apikey 的签名
+        if ( ! lan_sign_verify($payload)) {
+            return false;
+        }
+        $this->rsa = $payload;
+        return true;
     }
 
     protected function _checkMd5Sign()

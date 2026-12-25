@@ -108,14 +108,33 @@ class Crontab extends AbstractCronTask
                 continue;
             }
 
-            $runClass = ucfirst($value['eclass'] ?? '');
-            if ($runClass && strpos($runClass, '\\') === false) {
-                $runClass = $namespace . $runClass;
+            $runClass = ltrim((string)($value['eclass'] ?? ''), '\\');
+            if ($runClass !== '' && strpos($runClass, '\\') === false) {
+                $runClass = ltrim($namespace, '\\') . ucfirst($runClass);
             }
-            if (empty($runClass) || empty($value['method']) || ! class_exists($runClass) || ! method_exists($runClass, $value['method'])) {
-                $this->throwable($value, "参数异常: run class: $runClass, run method: {$value['method']}");
+            $method = (string)($value['method'] ?? '');
+            // eclass 只能是配置命名空间下的类，禁止通过完整类名调用任意类的任意方法
+            if (
+                $runClass === ''
+                || strpos($runClass, ltrim($namespace, '\\')) !== 0
+                || ! preg_match('/^[A-Za-z_][A-Za-z0-9_]*$/', $method)
+                || strpos($method, '__') === 0
+                || ! class_exists($runClass)
+            ) {
+                $this->throwable($value, "参数异常: run class: $runClass, run method: $method");
                 continue;
             }
+            $Ref = new \ReflectionClass($runClass);
+            if ( ! $Ref->hasMethod($method)) {
+                $this->throwable($value, "参数异常: run class: $runClass, run method: $method");
+                continue;
+            }
+            $RefMethod = $Ref->getMethod($method);
+            if ( ! $RefMethod->isPublic() || $RefMethod->isStatic() || $RefMethod->isConstructor()) {
+                $this->throwable($value, "参数异常: run class: $runClass, run method: $method");
+                continue;
+            }
+            $runClass = '\\' . $runClass;
             $value['eclass'] = $runClass;
 
             $instance = $this->tplInstance($value, $args);

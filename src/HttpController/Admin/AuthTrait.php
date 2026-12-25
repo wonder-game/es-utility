@@ -295,11 +295,16 @@ trait AuthTrait
     {
         $post = $this->post;
         $pk = $this->Model->getPk();
-        if ( ! isset($post[$pk]) || ( ! isset($post[$post['column']]) && ! isset($post['value']))) {
+        $column = $post['column'] ?? '';
+        // column 会拼进字段名和 json_set 路径，只允许字段名或 字段名.路径
+        if (
+            ! is_string($column)
+            || ! preg_match('/^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)*$/', $column)
+            || ! isset($post[$pk])
+            || ( ! isset($post[$column]) && ! isset($post['value']))
+        ) {
             return $this->error(Code::ERROR_OTHER, Dictionary::ADMIN_AUTHTRAIT_15);
         }
-
-        $column = $post['column'];
 
         $model = $this->__getModel();
 
@@ -310,13 +315,16 @@ trait AuthTrait
         }
 
         $value = $post[$column] ?? $post['value'];
+        if ( ! is_scalar($value) && $value !== null) {
+            return $this->error(Code::ERROR_OTHER, Dictionary::ADMIN_AUTHTRAIT_15);
+        }
         if (strpos($column, '.') === false) {
             // 普通字段
             $upd = $model->update([$column => $value], $where);
         } else {
-            // json字段
-            list($one, $two) = explode('.', $column);
-            $upd = $model->update([$one => QueryBuilder::func(sprintf("json_set($one, '$.%s','%s')", $two, $value))], $where);
+            // json字段：路径片段已在上面校验，值用参数绑定，避免单引号逃逸
+            list($one, $two) = explode('.', $column, 2);
+            $upd = $model->update([$one => QueryBuilder::func("json_set($one, '$.$two', ?)", [$value])], $where);
         }
 
 //        $rowCount = $model->lastQueryResult()->getAffectedRows();
@@ -384,13 +392,19 @@ trait AuthTrait
         $sortValue = $this->input['_sortValue'] ?? ''; // 'ascend' | 'descend'
 
         $order = [];
-        if ($sortField && $sortValue) {
+        // 只放行字段名和排序方向，不合规的参数直接忽略，避免拼进 ORDER BY
+        if (
+            is_string($sortField) && is_string($sortValue)
+            && preg_match('/^[A-Za-z0-9_.]+(,[A-Za-z0-9_.]+)*$/', $sortField)
+            && preg_match('/^(ascend|descend|asc|desc)(,(ascend|descend|asc|desc))*$/i', $sortValue)
+        ) {
             $sortField = explode(',', $sortField);
             // 去掉前端的end后缀
-            $sortValue = explode(',', str_replace('end', '', $sortValue));
+            $sortValue = explode(',', strtolower(str_replace('end', '', $sortValue)));
             foreach ($sortField as $k => $v) {
                 // 如无对应的指定顺序则保持与第一个字段的相同
-                $order[$v] = $sortValue[$k] ?? $sortValue[0];
+                $dir = $sortValue[$k] ?? $sortValue[0];
+                in_array($dir, ['asc', 'desc'], true) && $order[$v] = $dir;
             }
         }
 
@@ -398,14 +412,17 @@ trait AuthTrait
             $sort = $this->Model->sort;
             // 'id desc'
             if (is_string($sort)) {
-                list($sortField, $sortValue) = explode(' ', $sort);
-                $order[$sortField] = $sortValue;
+                list($sortField, $sortValue) = array_pad(explode(' ', trim($sort), 2), 2, '');
+                $sortValue = strtolower($sortValue);
+                if (preg_match('/^[A-Za-z0-9_.]+$/', $sortField) && in_array($sortValue, ['asc', 'desc'], true)) {
+                    $order[$sortField] = $sortValue;
+                }
             } // ['sort' => 'desc'] || ['sort' => 'desc', 'id' => 'asc']
             else if (is_array($sort)) {
                 // 保证传值的最高优先级
                 foreach ($sort as $k => $v) {
-                    if ( ! isset($order[$k])) {
-                        $order[$k] = $v;
+                    if ( ! isset($order[$k]) && is_string($k) && preg_match('/^[A-Za-z0-9_.]+$/', $k) && in_array(strtolower($v), ['asc', 'desc'], true)) {
+                        $order[$k] = strtolower($v);
                     }
                 }
             }

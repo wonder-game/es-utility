@@ -37,13 +37,29 @@ trait PackageTrait
 
     public function _saveKeyValue($return = false)
     {
+        // name 会作为 extension 的层级路径，只允许 a.b.c 形式，禁止把用户输入拼进代码执行
+        $name = $this->post['name'] ?? '';
+        if ( ! is_string($name) || ! preg_match('/^[A-Za-z0-9_\-]+(\.[A-Za-z0-9_\-]+)*$/', $name)) {
+            throw new HttpParamException('name参数错误');
+        }
         $kv = format_keyval($this->post['kv'] ?? []);
-        $model = $this->Model->where('id', $this->post['id'])->get();
+        $model = $this->Model->where('id', intval($this->post['id'] ?? 0))->get();
+        if (empty($model)) {
+            throw new HttpParamException('包不存在');
+        }
         $extension = $model->getAttr('extension');
+        is_array($extension) or $extension = [];
 
-        // 由a.b.c 组装成 ['a']['b']['c']
-        $name = "['" . str_replace('.', "']['", $this->post['name']) . "']";
-        eval("\$extension$name = " . var_export($kv, true) . ';');
+        // 由a.b.c 组装成 ['a']['b']['c']，按层级引用赋值，不再用 eval
+        $ref = &$extension;
+        foreach (explode('.', $name) as $seg) {
+            if ( ! isset($ref[$seg]) || ! is_array($ref[$seg])) {
+                $ref[$seg] = [];
+            }
+            $ref = &$ref[$seg];
+        }
+        $ref = $kv;
+        unset($ref);
 
         $model->extension = $extension;
         $model->update();
