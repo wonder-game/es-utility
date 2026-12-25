@@ -1138,6 +1138,30 @@ if ( ! function_exists('lan_sign')) {
     }
 }
 
+if ( ! function_exists('lan_sign_nonce_pool')) {
+    /**
+     * nonce 校验使用的 Redis 池名：优先 LAN_API.nonce_pool 配置，其次当前模块自己的池（APP_MODULE），
+     * 最后取 config('REDIS') 的第一个池。池不存在时返回空串，调用方跳过 nonce 校验
+     * @return string
+     */
+    function lan_sign_nonce_pool(): string
+    {
+        $name = config('LAN_API.nonce_pool');
+        if (is_string($name) && $name !== '') {
+            return $name;
+        }
+        $pools = config('REDIS');
+        if ( ! is_array($pools) || empty($pools)) {
+            return '';
+        }
+        if (defined('APP_MODULE') && isset($pools[APP_MODULE])) {
+            return APP_MODULE;
+        }
+        $keys = array_keys($pools);
+        return (string)reset($keys);
+    }
+}
+
 if ( ! function_exists('lan_sign_verify')) {
     /**
      * 内网 API 的 md5 验签，与 lan_sign 配对
@@ -1156,22 +1180,43 @@ if ( ! function_exists('lan_sign_verify')) {
             return false;
         }
         // 时间戳校验，防重放：只认 300 秒内的签名
-        $time = $params['time'] ?? null;
+        // 新协议用 _time，避免覆盖业务参数里的 time；旧协议和旧 md5 规则仍然只看 time
+        $time = $params['_time'] ?? $params['time'] ?? null;
         if ( ! is_numeric($time) || abs(time() - (int)$time) > 300) {
             return false;
         }
-        if ( ! hash_equals(lan_sign($params, $key), $sign)) {
+        $key = $key ?: config('ENCRYPT.apikey');
+        if ( ! $key) {
+            throw new \Exception('Missing configuration: ENCRYPT.apikey');
+        }
+        $signOk = hash_equals(lan_sign($params, $key), $sign);
+        if ( ! $signOk) {
+            // 兼容旧规则 md5(encry . time . apikey)，供尚未升级的调用方过渡
+            $encry = $params['encry'] ?? '';
+            $legacyTime = $params['time'] ?? '';
+            $legacy = md5(
+                (is_scalar($encry) ? (string)$encry : '')
+                . (is_scalar($legacyTime) ? (string)$legacyTime : '')
+                . $key
+            );
+            $signOk = hash_equals($legacy, $sign);
+        }
+        if ( ! $signOk) {
             return false;
         }
         // 带 nonce 的请求只允许使用一次；Redis 不可用时退回时间戳校验，不阻断业务
         $nonce = $params['nonce'] ?? '';
         if (is_string($nonce) && $nonce !== '') {
             try {
-                $passed = RedisPool::invoke(function (Redis $redis) use ($nonce) {
-                    return (bool)$redis->set('lan_sign_nonce:' . md5($nonce), 1, ['NX', 'EX' => 600]);
-                }, 'default');
-                if ( ! $passed) {
-                    return false;
+                $poolName = lan_sign_nonce_pool();
+                if ($poolName !== '') {
+                    $passed = RedisPool::invoke(function (Redis $redis) use ($nonce) {
+                        return (bool)$redis->set('lan_sign_nonce:' . md5($nonce), 1, ['NX', 'EX' => 600]);
+                    }, $poolName);
+                    // 池未注册时 invoke 返回 null，只有明确返回 false 才视为重复 nonce
+                    if ($passed === false) {
+                        return false;
+                    }
                 }
             } catch (\Throwable $e) {
                 // ignore
@@ -1445,37 +1490,39 @@ if ( ! function_exists('request_lan_api')) {
             return false;
         }
 
-        // 参数加密
-        switch (strtolower($encry)) {
-            case 'rsa':
-                // 明文里带签名、时间戳和随机串，接收方解密后必须校验，防止只用公钥加密伪造报文
-                $openssl = LamOpenssl::getInstance();
-                $payload = $data;
-                $payload['encry'] = 'rsa';
-                $payload['time'] = time();
-                $payload['nonce'] = bin2hex(random_bytes(16));
-                $payload['sign'] = lan_sign($payload);
-                $params = [
-                    'encry' => 'rsa',
-                    config('RSA.key') => $openssl->encrypt(json_encode($payload))
-                ];
-                break;
-
-            // 注意这种方式为了安全，记得在服务提供方的代码里写验签
-            case 'md5':
-                $params = $data + [
-                        'encry' => 'md5',
-                        'time' => time(),
-                        'nonce' => bin2hex(random_bytes(16)),
-                    ];
-                // 验签见 lan_sign_verify
-                $params['sign'] = lan_sign($params);
-                break;
-
-            default:
-                notice_limit("lan_api_encry_$lan_key", "{$lan_key} API请求失败，未知的加密协议$encry");
-                return false;
+        // 参数加密：每次发送/重试都重新生成 _time/nonce/sign，避免重试复用 nonce 被当成重放
+        // 协议字段用 _time，不覆盖业务参数里可能存在的 time
+        $encryLower = strtolower($encry);
+        if ( ! in_array($encryLower, ['rsa', 'md5'], true)) {
+            notice_limit("lan_api_encry_$lan_key", "{$lan_key} API请求失败，未知的加密协议$encry");
+            return false;
         }
+        $buildParams = function () use ($encryLower, $data) {
+            switch ($encryLower) {
+                case 'rsa':
+                    // 明文里带签名、时间戳和随机串，接收方解密后必须校验，防止只用公钥加密伪造报文
+                    $openssl = LamOpenssl::getInstance();
+                    $payload = $data;
+                    $payload['encry'] = 'rsa';
+                    $payload['_time'] = time();
+                    $payload['nonce'] = bin2hex(random_bytes(16));
+                    $payload['sign'] = lan_sign($payload);
+                    return [
+                        'encry' => 'rsa',
+                        config('RSA.key') => $openssl->encrypt(json_encode($payload))
+                    ];
+
+                // 注意这种方式为了安全，记得在服务提供方的代码里写验签
+                default:
+                    $params = $data;
+                    $params['encry'] = 'md5';
+                    $params['_time'] = time();
+                    $params['nonce'] = bin2hex(random_bytes(16));
+                    // 验签见 lan_sign_verify
+                    $params['sign'] = lan_sign($params);
+                    return $params;
+            }
+        };
 
         // 支持字符串和数组配置
         $lanIp = is_array($lan['ip']) ? ($lan['ip'][array_rand($lan['ip'])]) : $lan['ip'];
@@ -1486,23 +1533,41 @@ if ( ! function_exists('request_lan_api')) {
         unset($cfg['timeout'], $cfg['breaker']);
         $option = $timeout > 0 ? ['client_set' => ['timeout' => floatval($timeout)]] : [];
 
+        // 重试由本函数控制（HttpRequest 内部重试会复用同一份 nonce/sign）
+        $retryTimes = max(0, intval($cfg['retryTimes'] ?? 3));
+        $retrySeconds = floatval($cfg['seconds'] ?? 0.5);
+        $throw = $cfg['throw'] ?? true;
         $cfg = array_merge($cfg, [
             'keyword' => $lan_key,
-            'retryCallback' => function ($code, $res, $org) {
-                return ($res['code'] ?? 0) == 200;
+            'retryTimes' => 0,
+            'retryCallback' => function () {
+                return true;
             }
         ]);
 
         try {
-            $res = hcurl($url, $params, $method, ['Host' => $lan['domain']] + $headers, $cfg, $option);
-            if ( ! is_array($res) || ($res['code'] ?? 0) != 200) {
-                // throw=false 时 HttpRequest 不抛异常，直接返回解析结果
-                // 对端有正常的业务响应（只是业务码不是 200）说明服务是通的，不计入熔断；只有超时、断线、非 JSON 才算失败
-                $breaker && (is_array($res) ? Breaker::success($breaker) : Breaker::fail($breaker));
-                return is_array($res) ? ($res['result'] ?? null) : null;
+            $res = null;
+            for ($attempt = 0; $attempt <= $retryTimes; $attempt++) {
+                if ($attempt > 0) {
+                    Coroutine::sleep($retrySeconds);
+                }
+                $params = $buildParams();
+                $res = hcurl($url, $params, $method, ['Host' => $lan['domain']] + $headers, $cfg, $option);
+                if (is_array($res) && ($res['code'] ?? 0) == 200) {
+                    $breaker && Breaker::success($breaker);
+                    return $res['result'];
+                }
             }
-            $breaker && Breaker::success($breaker);
-            return $res['result'];
+            if (is_array($res)) {
+                // 对端有正常的业务响应（只是业务码不是 200）说明服务是通的，不计入熔断；只有超时、断线、非 JSON 才算失败
+                if ($throw) {
+                    throw new \Exception(json_encode($res, JSON_UNESCAPED_UNICODE), intval($res['code'] ?? 0));
+                }
+                $breaker && Breaker::success($breaker);
+                return $res['result'] ?? null;
+            }
+            $breaker && Breaker::fail($breaker);
+            return null;
         } catch (\Exception $e) {
             $breaker && Breaker::fail($breaker);
             notice_limit("lan_api_$lan_key$uri", $e->getMessage(), null, $notice);

@@ -11,7 +11,7 @@ trait BaseTrait
     protected function onRequest(?string $action): ?bool
     {
         return parent::onRequest($action)
-            && ($this->input['encry'] == 'md5' ? $this->_checkMd5Sign() : $this->_checkRsaSign());
+            && (($this->input['encry'] ?? '') == 'md5' ? $this->_checkMd5Sign() : $this->_checkRsaSign());
     }
 
     protected function _checkRsaSign()
@@ -29,15 +29,25 @@ trait BaseTrait
         if ( ! lan_sign_verify($payload)) {
             return false;
         }
+        // 协议字段不交给业务层，业务数据里的 time 等字段保持原样
+        if (isset($payload['_time'])) {
+            unset($payload['encry'], $payload['_time'], $payload['nonce'], $payload['sign']);
+        } else {
+            // 兼容 v2.14.22 刚上线时用 time 作为协议时间戳的报文
+            unset($payload['encry'], $payload['time'], $payload['nonce'], $payload['sign']);
+        }
         $this->rsa = $payload;
         return true;
     }
 
     protected function _checkMd5Sign()
     {
-        $this->rsa = $this->input;
         // 验签取原始参数，不用 $this->input（可能被 httpOnRequestFunc 改写过），见 request_raw_params
-        // lan_sign_verify 同时兼容新规则与旧规则 md5(encry.time.apikey)
-        return lan_sign_verify(request_raw_params($this->request()));
+        // lan_sign_verify 兼容新规则（_time/time + nonce）与旧规则 md5(encry.time.apikey)
+        $ok = lan_sign_verify(request_raw_params($this->request()));
+        if ($ok) {
+            $this->rsa = $this->input;
+        }
+        return $ok;
     }
 }

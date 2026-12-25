@@ -116,7 +116,7 @@ class Crontab extends AbstractCronTask
             // eclass 只能是配置命名空间下的类，禁止通过完整类名调用任意类的任意方法
             if (
                 $runClass === ''
-                || strpos($runClass, ltrim($namespace, '\\')) !== 0
+                || strpos($runClass, $namespace) !== 0
                 || ! preg_match('/^[A-Za-z_][A-Za-z0-9_]*$/', $method)
                 || strpos($method, '__') === 0
                 || ! class_exists($runClass)
@@ -137,7 +137,13 @@ class Crontab extends AbstractCronTask
             $runClass = '\\' . $runClass;
             $value['eclass'] = $runClass;
 
-            $instance = $this->tplInstance($value, $args);
+            try {
+                $instance = $this->tplInstance($value, $args);
+            } catch (\Throwable $e) {
+                // 单个任务的模板类配置错误不影响其他任务
+                $this->throwable($value, "任务模板实例化失败: {$e->getMessage()}");
+                continue;
+            }
             // 投递给异步任务
             $finish = $task->async($instance, function ($reply, $taskId, $workerIndex) use ($value) {
                 trace("[CRONTAB] SUCCESS id={$value['id']}, name={$value['name']}, reply={$reply}, workerIndex={$workerIndex}, taskid={$taskId}");
