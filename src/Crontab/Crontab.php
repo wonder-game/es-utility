@@ -4,7 +4,6 @@
 namespace WonderGame\EsUtility\Crontab;
 
 use Cron\CronExpression;
-use EasySwoole\Component\AtomicManager;
 use EasySwoole\EasySwoole\Crontab\AbstractCronTask;
 use EasySwoole\EasySwoole\Task\TaskManager;
 use EasySwoole\EasySwoole\Trigger;
@@ -16,16 +15,6 @@ use WonderGame\EsUtility\Task\Crontab as CrontabTemplate;
 
 class Crontab extends AbstractCronTask
 {
-    const KEY_CRONTAB_DELIVERY_TIMEOUT = 'crontab_delivery_timeout';
-    // 启用（到点，也就是时间符合才运行）
-    const STATUS_ENABLED = 0;
-    // 禁用（不运行）
-    const STATUS_DISABLED = 1;
-    // 只运行一次（到点运行后会变成禁用）
-    const STATUS_ONCE = 2;
-    // 马上运行（1分钟后就运行，完成后会变成启用）
-    const STATUS_RUNNOW = 3;
-
     protected $tableName = 'crontab';
 
     public static function getRule(): string
@@ -47,7 +36,7 @@ class Crontab extends AbstractCronTask
 
     public function throwable($row, string $message)
     {
-        trace($message . ', task status=' . json_encode(TaskManager::getInstance()->status()), 'error');
+        trace($message, 'error');
         $text = implode(" \n\n ", [
             '### **Crontab异常**',
             '- 服务器: ' . config('SERVNAME'),
@@ -82,19 +71,18 @@ class Crontab extends AbstractCronTask
             return;
         }
 
-        $namespace = $config['namespace'] ?: '\\App\\Crontab';
-        $namespace = rtrim($namespace, '\\') . '\\';
+        // eclass 会去掉前导反斜杠再比较，命名空间也要统一去掉前导反斜杠并带结尾反斜杠
+        $namespace = trim((string)($config['namespace'] ?? ''), '\\') ?: 'App\\Crontab';
+        $namespace = $namespace . '\\';
 
         $task = TaskManager::getInstance();
-
         foreach ($list as $value) {
             if ( ! CronExpression::isValidExpression($value['rule'])) {
                 $this->throwable($value, "运行规则设置错误 {$value['rule']}");
                 continue;
             }
 
-            $runNow = $value['status'] == self::STATUS_RUNNOW;
-            if ( ! $runNow && ! (CronExpression::factory($value['rule'])->isDue())) {
+            if ( ! (CronExpression::factory($value['rule'])->isDue())) {
                 // 时间未到
                 continue;
             }
@@ -108,33 +96,56 @@ class Crontab extends AbstractCronTask
                 continue;
             }
 
-            $runClass = ucfirst($value['eclass'] ?? '');
-            if ($runClass && strpos($runClass, '\\') === false) {
-                $runClass = $namespace . $runClass;
+            $runClass = ltrim((string)($value['eclass'] ?? ''), '\\');
+            if ($runClass !== '' && strpos($runClass, '\\') === false) {
+                $runClass = ltrim($namespace, '\\') . ucfirst($runClass);
             }
-            if (empty($runClass) || empty($value['method']) || ! class_exists($runClass) || ! method_exists($runClass, $value['method'])) {
-                $this->throwable($value, "参数异常: run class: $runClass, run method: {$value['method']}");
+            $method = (string)($value['method'] ?? '');
+            // eclass 只能是配置命名空间下的类，禁止通过完整类名调用任意类的任意方法
+            if (
+                $runClass === ''
+                || strpos($runClass, $namespace) !== 0
+                || ! preg_match('/^[A-Za-z_][A-Za-z0-9_]*$/', $method)
+                || strpos($method, '__') === 0
+                || ! class_exists($runClass)
+            ) {
+                $this->throwable($value, "参数异常: run class: $runClass, run method: $method");
                 continue;
             }
-            $value['eclass'] = $runClass;
+            $Ref = new \ReflectionClass($runClass);
+            if ( ! $Ref->hasMethod($method)) {
+                $this->throwable($value, "参数异常: run class: $runClass, run method: $method");
+                continue;
+            }
+            $RefMethod = $Ref->getMethod($method);
+            if ( ! $RefMethod->isPublic() || $RefMethod->isStatic() || $RefMethod->isConstructor()) {
+                $this->throwable($value, "参数异常: run class: $runClass, run method: $method");
+                continue;
+            }
+            $value['eclass'] = '\\' . $runClass;
 
-            $instance = $this->tplInstance($value, $args);
+            try {
+                $instance = $this->tplInstance($value, $args);
+            } catch (\Throwable $e) {
+                // 单个任务的模板类配置错误不影响其他任务
+                $this->throwable($value, "任务模板实例化失败: {$e->getMessage()}");
+                continue;
+            }
             // 投递给异步任务
             $finish = $task->async($instance, function ($reply, $taskId, $workerIndex) use ($value) {
                 trace("[CRONTAB] SUCCESS id={$value['id']}, name={$value['name']}, reply={$reply}, workerIndex={$workerIndex}, taskid={$taskId}");
             });
-            if ($finish > 0) {
-                if ($value['status'] == self::STATUS_ONCE) {
-                    $Drive->update($value['id'], self::STATUS_DISABLED);
-                } elseif ($value['status'] == self::STATUS_RUNNOW) {
-                    $Drive->update($value['id'], self::STATUS_ENABLED);
-                }
-                continue;
+            // 运行一次
+            $once = $config['status_once'] ?? 2;
+            // 禁用状态
+            $disabled = $config['status_disabled'] ?? 1;
+            if ($finish > 0 && $value['status'] == $once) {
+                $Drive->update($value['id'], $disabled);
             }
 
-            // 返回值 -7 需要处理
-            $finish === -7 && $this->handleDeliveryTimeout();
-            $this->throwable($value, "投递失败: 返回值={$finish}, id={$value['id']}, name={$value['name']}");
+            if ($finish <= 0) {
+                $this->throwable($value, "投递失败: 返回值={$finish}, id={$value['id']}, name={$value['name']}");
+            }
         }
     }
 
@@ -196,33 +207,6 @@ class Crontab extends AbstractCronTask
         } else {
             trace("$className 异步任务模板未实现TaskInterface接口, 已使用默认模板", 'error');
             return new $dftTpl($row, $params);
-        }
-    }
-
-    /**
-     * 处理任务投递超时(投递异步任务返回-7)
-     * 累积到N个-7，就生成文件，并清零计数器，靠linux的crontab检测到这个文件就把admin重启，并删除文件
-     */
-    protected function handleDeliveryTimeout()
-    {
-        // 采用 ES 自带的原子计数器计数
-
-        // 请在registerCrontab注册一下该key的计数器，不注册则不处理
-        $ato = AtomicManager::getInstance()->get(self::KEY_CRONTAB_DELIVERY_TIMEOUT);
-        if ( ! $ato) {
-            return;
-        }
-
-        $ato->add(1);
-
-        // 如果超过指定次数，则重置计数器并生成 lock 文件
-        // linux的crontab检测到这个文件就把admin重启，并删除文件
-        $times = $ato->get();
-        if ($times > config('crontab_delivery')) {
-            $lockfile = config('LOG.dir') . '/crontab.lock';
-            file_put_contents($lockfile, 'locked' . $times);
-
-            $ato->set(0);
         }
     }
 }

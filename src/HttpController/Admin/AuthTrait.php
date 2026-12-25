@@ -35,7 +35,7 @@ trait AuthTrait
      ***********************************************************************/
 
     // 别名认证
-    protected array $_authAlias = ['change' => 'edit', 'export' => 'index', 'stsUpload' => 'add'];
+    protected array $_authAlias = ['change' => 'edit', 'export' => 'index'];
 
     // 无需认证
     protected array $_authOmit = ['upload', 'options'];
@@ -295,11 +295,16 @@ trait AuthTrait
     {
         $post = $this->post;
         $pk = $this->Model->getPk();
-        if ( ! isset($post[$pk]) || ( ! isset($post[$post['column']]) && ! isset($post['value']))) {
+        $column = $post['column'] ?? '';
+        // column 会拼进字段名和 json_set 路径，只允许字段名或 字段名.路径
+        if (
+            ! is_string($column)
+            || ! preg_match('/^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)*$/', $column)
+            || ! isset($post[$pk])
+            || ( ! isset($post[$column]) && ! isset($post['value']))
+        ) {
             return $this->error(Code::ERROR_OTHER, Dictionary::ADMIN_AUTHTRAIT_15);
         }
-
-        $column = $post['column'];
 
         $model = $this->__getModel();
 
@@ -310,13 +315,16 @@ trait AuthTrait
         }
 
         $value = $post[$column] ?? $post['value'];
+        if ( ! is_scalar($value) && $value !== null) {
+            return $this->error(Code::ERROR_OTHER, Dictionary::ADMIN_AUTHTRAIT_15);
+        }
         if (strpos($column, '.') === false) {
             // 普通字段
             $upd = $model->update([$column => $value], $where);
         } else {
-            // json字段
-            list($one, $two) = explode('.', $column);
-            $upd = $model->update([$one => QueryBuilder::func(sprintf("json_set($one, '$.%s','%s')", $two, $value))], $where);
+            // json字段：路径片段已在上面校验，值用参数绑定，避免单引号逃逸
+            list($one, $two) = explode('.', $column, 2);
+            $upd = $model->update([$one => QueryBuilder::func("json_set($one, '$.$two', ?)", [$value])], $where);
         }
 
 //        $rowCount = $model->lastQueryResult()->getAffectedRows();
@@ -384,13 +392,19 @@ trait AuthTrait
         $sortValue = $this->input['_sortValue'] ?? ''; // 'ascend' | 'descend'
 
         $order = [];
-        if ($sortField && $sortValue) {
+        // 只放行字段名和排序方向，不合规的参数直接忽略，避免拼进 ORDER BY
+        if (
+            is_string($sortField) && is_string($sortValue)
+            && preg_match('/^[A-Za-z0-9_.]+(,[A-Za-z0-9_.]+)*$/', $sortField)
+            && preg_match('/^(ascend|descend|asc|desc)(,(ascend|descend|asc|desc))*$/i', $sortValue)
+        ) {
             $sortField = explode(',', $sortField);
             // 去掉前端的end后缀
-            $sortValue = explode(',', str_replace('end', '', $sortValue));
+            $sortValue = explode(',', strtolower(str_replace('end', '', $sortValue)));
             foreach ($sortField as $k => $v) {
                 // 如无对应的指定顺序则保持与第一个字段的相同
-                $order[$v] = $sortValue[$k] ?? $sortValue[0];
+                $dir = $sortValue[$k] ?? $sortValue[0];
+                in_array($dir, ['asc', 'desc'], true) && $order[$v] = $dir;
             }
         }
 
@@ -398,14 +412,17 @@ trait AuthTrait
             $sort = $this->Model->sort;
             // 'id desc'
             if (is_string($sort)) {
-                list($sortField, $sortValue) = explode(' ', $sort);
-                $order[$sortField] = $sortValue;
+                list($sortField, $sortValue) = array_pad(explode(' ', trim($sort), 2), 2, '');
+                $sortValue = strtolower($sortValue);
+                if (preg_match('/^[A-Za-z0-9_.]+$/', $sortField) && in_array($sortValue, ['asc', 'desc'], true)) {
+                    $order[$sortField] = $sortValue;
+                }
             } // ['sort' => 'desc'] || ['sort' => 'desc', 'id' => 'asc']
             else if (is_array($sort)) {
                 // 保证传值的最高优先级
                 foreach ($sort as $k => $v) {
-                    if ( ! isset($order[$k])) {
-                        $order[$k] = $v;
+                    if ( ! isset($order[$k]) && is_string($k) && preg_match('/^[A-Za-z0-9_.]+$/', $k) && in_array(strtolower($v), ['asc', 'desc'], true)) {
+                        $order[$k] = strtolower($v);
                     }
                 }
             }
@@ -427,15 +444,14 @@ trait AuthTrait
         // 处理表头，客户端应统一处理表头
         $th = [];
         if ($thStr = $this->input[config('fetchSetting.exportThField')]) {
-            // _th=ymd&s=日期&d|reg=注册&n|login=登录&n
+            // _th=ymd=日期|reg=注册|login=登录
 
             $thArray = explode('|', urldecode($thStr));
             foreach ($thArray as $value) {
                 list ($thKey, $thValue) = explode('=', $value);
                 // 以表头key表准
                 if ($thKey) {
-                    list($thval, $thtype) = explode('&', $thValue);
-                    $th[$thKey] = [$thval ?? '', $thtype ?? ''];
+                    $th[$thKey] = $thValue ?? '';
                 }
             }
         }
@@ -474,8 +490,14 @@ trait AuthTrait
 
         // 客户端response响应头获取不到Content-Disposition，用参数传文件名
         $fileName = $this->input[config('fetchSetting.exprotFilename')] ?? '';
-        if (empty($fileName)) {
+        // 导出文件名会拼接成完整路径并交给 sendFile/unlink，必须去掉路径分隔符和 ..，防止路径穿越
+        $fileName = is_scalar($fileName) ? str_replace(['/', '\\', "\0", '..'], '', (string)$fileName) : '';
+        $fileName = trim($fileName);
+        if ($fileName === '') {
             $fileName = sprintf('export-%d-%s.xlsx', date(DateUtils::YmdHis), substr(uniqid(), -5));
+        }
+        if (substr($fileName, -5) !== '.xlsx') {
+            $fileName .= '.xlsx';
         }
 
         $excel->ouputFileByCursor($fileName, $th, $Gener, function ($alldata) {
@@ -500,18 +522,33 @@ trait AuthTrait
         });
     }
 
+    // 允许上传的扩展名白名单：上传目录位于 public 下，禁止脚本、html/svg 等可执行或可被浏览器解析的类型
+    protected function isSafeUploadExt(string $ext): bool
+    {
+        static $allow = [
+            'jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'ico',
+            'mp4', 'mov', 'avi', 'mkv', 'webm', 'mp3', 'wav', 'm4a', 'aac', 'ogg', 'amr',
+            'pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'csv', 'txt', 'json',
+            'zip', 'rar', '7z', 'gz', 'tar',
+            'apk', 'ipa',
+        ];
+        return in_array(strtolower($ext), $allow, true);
+    }
+
     public function upload()
     {
         try {
             /** @var \EasySwoole\Http\Message\UploadFile $file */
             $file = $this->request()->getUploadedFile($this->uploadKey);
+            if ( ! $file) {
+                throw new FileException('未获取到上传文件');
+            }
 
-            // todo 文件校验
-            $fileType = $file->getClientMediaType();
-
-            $clientFileName = $file->getClientFilename();
-            $arr = explode('.', $clientFileName);
-            $suffix = end($arr);
+            $clientFileName = (string)$file->getClientFilename();
+            $suffix = strtolower(pathinfo($clientFileName, PATHINFO_EXTENSION));
+            if ( ! $this->isSafeUploadExt($suffix)) {
+                throw new FileException('不支持的上传文件类型');
+            }
 
             $ymd = date(DateUtils::YMD);
             $join = "/{$ymd}/";
@@ -532,21 +569,6 @@ trait AuthTrait
         }
     }
 
-    /**
-     * 使用Sts临时密钥从客户端直传对象存储,返回客户端需要的参数列表
-     * @param string $cloudKey 对象存储的key（文件路径）
-     * @param int $expire sts有效期,阿里云最大支持1h
-     * @return array
-     * @throws \Exception
-     */
-    protected function __stsUpload($cloudKey, $expire = 3600)
-    {
-        $resp = storage()->stsUpload($expire);
-        // 上传对象存储key
-        $resp['cloudKey'] = $cloudKey;
-        return $resp;
-    }
-
     // 分片上传的主目录
     protected function getUploadPartDir()
     {
@@ -557,26 +579,36 @@ trait AuthTrait
     }
 
     /**
-     * 大文件分片上传，如果需要将文件上传到对象存储，请使用stsUpload，从客户端直传对象存储
+     * 大文件分片上传，合并的操作耗时稍久，记得将客户端timeout设置大一些
      * 1. 创建分片id， type=start
-     * 2. 上传每一个分片文件,且合并（客户端将File切割为Blob[]）在每片上传时合并，因为放在最后一起合并耗时太久，超大文件下会合并超时
-     * 3. 使用文件md5校验文件一致性，type=end
+     * 2. 上传每一个分片文件（客户端将File切割为Blob[]）
+     * 3. 合并所有分片，type=end
      * @return void
      * @throws \HttpParamException
      */
     public function _uploadPart($return = false)
     {
-        if ($this->input['type'] === 'start') {
+        // upload_id / filename / part 都会参与本地文件路径拼接，只允许安全的文件名片段，禁止路径穿越
+        $safeName = function ($val) {
+            return is_scalar($val) && preg_match('/^[A-Za-z0-9_.\-]+$/', (string)$val) && strpos((string)$val, '..') === false;
+        };
+        $type = is_scalar($this->input['type'] ?? null) ? (string)$this->input['type'] : '';
+        if ($type === 'start') {
 
-            $ext = pathinfo($this->input['filename'], PATHINFO_EXTENSION);
+            $filename = $this->input['filename'] ?? '';
+            $ext = pathinfo(is_string($filename) ? $filename : '', PATHINFO_EXTENSION);
+            $ext = strtolower(preg_replace('/[^A-Za-z0-9]/', '', $ext));
+            if ( ! $this->isSafeUploadExt($ext)) {
+                throw new HttpParamException('参数错误：不支持的文件类型');
+            }
             mt_srand();
             $uploadId = uniqid("$ext-") . '-' . mt_rand(10000, 99999);
 
             return $return ? $uploadId : $this->success($uploadId);
         }
-        elseif ($this->input['type'] === 'end')
+        elseif ($type === 'end')
         {
-            if (empty($this->input['upload_id'])) {
+            if (empty($this->input['upload_id']) || ! $safeName($this->input['upload_id'])) {
                 throw new HttpParamException("参数错误：upload_id is empty");
             }
 
@@ -587,7 +619,14 @@ trait AuthTrait
             $dir .= $relpath;
 
             // 保持上传文件名不变
-            $filename = $this->input['filename'];
+            $filename = $this->input['filename'] ?? '';
+            if ( ! $safeName($filename)) {
+                throw new HttpParamException('参数错误：filename 非法');
+            }
+            $ext = strtolower(pathinfo((string)$filename, PATHINFO_EXTENSION));
+            if ( ! $this->isSafeUploadExt($ext)) {
+                throw new HttpParamException('参数错误：不支持的文件类型');
+            }
 
             $parts = scandir($dir);
             // $parts = array_diff($parts, ['.', '..', '.upload']);
@@ -614,7 +653,7 @@ trait AuthTrait
             $file = $this->request()->getUploadedFile($this->uploadKey);
 
             $uploadId = $this->input['upload_id'];
-            if (empty($uploadId) || ! isset($this->input['part'])) {
+            if (empty($uploadId) || ! isset($this->input['part']) || ! $safeName($uploadId) || ! $safeName($this->input['part'])) {
                 throw new HttpParamException('没有上传标识符');
             }
             $dir = $this->getUploadPartDir();
@@ -679,7 +718,8 @@ trait AuthTrait
     {
         $filter = $this->input;
 
-        if (isset($filter['begintime'])) {
+        // 非标量参数（数组等）会让 strpos/strtotime/explode 报错或产生异常结果，统一忽略
+        if (isset($filter['begintime']) && is_scalar($filter['begintime']) && $filter['begintime'] !== '') {
             if ((strpos($filter['begintime'], ':') === false)) {
                 $filter['begintime'] .= ' 00:00:00';
             }
@@ -687,9 +727,11 @@ trait AuthTrait
             $filter['begintime'] = strtotime($filter['begintime']);
             $filter['beginday'] = date(DateUtils::YMD, $filter['begintime']);
             $filter['beginfmt'] = date(DateUtils::FMT_1, $filter['begintime']);
+        } else {
+            unset($filter['begintime']);
         }
 
-        if (isset($filter['endtime'])) {
+        if (isset($filter['endtime']) && is_scalar($filter['endtime']) && $filter['endtime'] !== '') {
             if (strpos($filter['endtime'], ':') === false) {
                 $filter['endtime'] .= ' 23:59:59';
             }
@@ -697,6 +739,8 @@ trait AuthTrait
             $filter['endtime'] = strtotime($filter['endtime']);
             $filter['endday'] = date(DateUtils::YMD, $filter['endtime']);
             $filter['endfmt'] = date(DateUtils::FMT_1, $filter['endtime']);
+        } else {
+            unset($filter['endtime']);
         }
 
         $extColName = ['gameid', 'pkgbnd', 'adid'];
@@ -704,7 +748,12 @@ trait AuthTrait
         // 特意让$filter拥有以下这几个key的成员，值至少为[]
         // 这样外围有需要可直接写 $filter['XXX'] && ....，而不需要写isset($filter['XXX']) && $filter['XXX'] && ....
         foreach ([... $extColName, 'status'] as $col) {
-            $filter[$col] = (isset($filter[$col]) && $filter[$col] !== '') ? explode(',', ($filter[$col])) : [];
+            $raw = $filter[$col] ?? null;
+            if (is_array($raw)) {
+                $filter[$col] = array_values(array_filter($raw, 'is_scalar'));
+            } else {
+                $filter[$col] = (isset($raw) && $raw !== '') ? explode(',', (string)$raw) : [];
+            }
         }
 
         // 非超级管理员只允许有权限的
@@ -723,7 +772,7 @@ trait AuthTrait
         }
 
         // 地区
-        $filter['area'] = $filter['area'] ?? '';
+        $filter['area'] = is_scalar($filter['area'] ?? null) ? (string)$filter['area'] : '';
 
         return $filter;
     }

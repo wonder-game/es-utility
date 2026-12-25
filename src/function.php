@@ -294,68 +294,21 @@ if ( ! function_exists('array_sort_multi')) {
     /**
      * 二维数组按某字段排序
      */
-    function array_sort_multi($data = [], $fields = '', $directions = SORT_DESC, $fmt = true, $filterCols = [], $customFn = null)
+    function array_sort_multi($data = [], $field = '', $direction = SORT_DESC, $fmt = true, $filterCols = [])
     {
-        if (empty($data)) {
-            return [];
-        }
-
-        // 处理单字段情况（兼容旧版）
-        if ( ! is_array($fields)) {
-            $fields = [$fields];
-            $directions = [$directions];
-        } elseif ( ! is_array($directions)) {
-            // 如果方向不是数组，所有字段使用相同方向
-            $directions = array_fill(0, count($fields), $directions);
-        }
-
-        $sortColumns = [];
-        foreach ($fields as $index => $field) {
-            $sortColumns[$field] = [
-                'direction' => $directions[$index] ?? SORT_DESC,
-                'values' => []
-            ];
-        }
-
-        // 确保所有字段的 values 数组包含所有行
-        $uniqids = array_keys($data);
-        foreach ($sortColumns as &$column) {
-            $column['values'] = array_fill_keys($uniqids, null);
-        }
-        unset($column);
-
+        if ( ! $data) return [];
+        $arrsort = [];
         foreach ($data as $uniqid => &$row) {
             foreach ($row as $key => &$value) {
-                // 格式化数字（保留原逻辑）
-                if ($fmt && ! in_array($key, $filterCols)) {
-                    $value = format_number($value, 2, true);
-                }
-
-                // 为排序字段准备数据（去掉%符号）
-                if (isset($sortColumns[$key])) {
-                    $val = $value;
-                    // 自定义排序
-                    if ($customFn && is_callable($customFn)) {
-                        $val = $customFn($key, $val);
-                    }
-                    $sortColumns[$key]['values'][$uniqid] = str_replace('%', '', $val);
-                }
+                $fmt && ! in_array($key, $filterCols) && $value = format_number($value, 2, true);
+                $arrsort[$key][$uniqid] = str_replace('%', '', $value);
             }
-            unset($value, $val);
+            unset($value);
         }
         unset($row);
-
-        // 准备 array_multisort 参数
-        $args = [];
-        foreach ($fields as $field) {
-            $args[] = $sortColumns[$field]['values'];
-            $args[] = $sortColumns[$field]['direction'];
+        if ($direction) {
+            array_multisort($arrsort[$field], $direction, $data);
         }
-        $args[] = &$data;
-
-        // 执行多字段排序
-        array_multisort(...$args);
-
         return $data;
     }
 }
@@ -400,7 +353,7 @@ if ( ! function_exists('listdate')) {
     function listdate($beginday, $endday, $type = 2, $format = 'Ymd', $keyfmt = 'ymd')
     {
         $type = is_numeric($type) ? (int)$type : $type;
-
+        $dif = difdate($beginday, $endday, ! ($type === 2 || $type === '%m' || $type === false));
         $arr = [];
         // 季
         if ($type === 3) {
@@ -432,14 +385,12 @@ if ( ! function_exists('listdate')) {
             } while ($by <= $arry[1]);
         } // 年
         elseif ($type === 4 || $type === '%y') {
-            $dif = difdate($beginday, $endday, '%y');
             $begintime = substr($beginday, 0, 4);
             for ($i = 0; $i <= $dif; ++$i) {
                 $arr[$begintime - 1] = $begintime . '0101'; // p2018=>strtotime(20190101)
                 ++$begintime;
             }
         } else {
-            $dif = difdate($beginday, $endday, ! ($type === 2 || $type === '%m' || $type === false));
             // 日期 p180302=>strtotime(20180303)
             if ($type === true || $type === 1 || $type === '%d') {
                 $unit = 'day';
@@ -507,10 +458,19 @@ if ( ! function_exists('verify_token')) {
     {
         $request = CtxRequest::getInstance()->request;
         $header or $header = $request->getHeaders();
-        // jwt所在的key
+        // 优先 header；老客户端可能只能用 GET 传 token，需要兼容
         $jk = config('ENCRYPT.jwtkey');
-        // 有些功能需求要靠url带上所有用户信息。 所以这里改成如果从header拿不到则会尝试取get参数的
-        if ( ! $token = $header[$jk][0] ?? $request->getQueryParam($jk)) {
+        $token = $header[$jk][0] ?? null;
+        if ( ! $token) {
+            // 后台模块默认禁止 URL 带 token（会进访问日志和 Referer），其它模块默认保持兼容
+            // 可用 config('ENCRYPT.jwt_query') 显式开启/关闭
+            $allowQuery = config('ENCRYPT.jwt_query');
+            if ($allowQuery === null) {
+                $allowQuery = ! (defined('APP_MODULE') && APP_MODULE === 'admin');
+            }
+            $allowQuery && $token = $request->getQueryParam($jk);
+        }
+        if ( ! $token) {
             throw new HttpParamException('缺少token', Code::CODE_BAD_REQUEST);
         }
         if ( ! $key) {
@@ -536,44 +496,37 @@ if ( ! function_exists('verify_token')) {
 if ( ! function_exists('ip')) {
     /**
      * 获取http客户端ip
-     * 取值优先级：X-Real-IP > X-Forwarded-For 第一个有效值 > remote_addr
-     * 前提：请求经过 nginx 等代理，代理会把 X-Real-IP 覆盖为真实客户端 IP；
-     * 若 Swoole 端口直接暴露公网，客户端可自行伪造这两个头，必须用安全组限制只有代理能访问
-     *
-     * 建议采用  域名->负载->后端服，然后在后端服的nginx.conf里写上 (以腾讯云为例)
-     * # 腾讯云CLB可信回源网段  七层回源业务网段100.127.0.0/16  ⊂ 健康检查网段 100.64.0.0/10
-     * set_real_ip_from 100.64.0.0/10;
-     * real_ip_header X-Forwarded-For;
-     * real_ip_recursive on;
-     *
      * @param null $Request
      * @return false|string
      */
     function ip($Request = null)
     {
         // Request继承 \EasySwoole\Http\Message\Message 皆可
-        if ( ! $Request instanceof Request) {
-            $Request = CtxRequest::getInstance()->request;
+        if ( ! $Request instanceof \EasySwoole\Http\Request) {
+            $Request = \WonderGame\EsUtility\Common\Classes\CtxRequest::getInstance()->request;
             if (empty($Request)) {
                 return false;
             }
         }
 
-        // 优先 X-Real-IP：nginx 用 proxy_set_header X-Real-IP $remote_addr 覆盖，是单一可信值
-        $realIp = trim($Request->getHeaderLine('x-real-ip'));
-        if ($realIp !== '' && strcasecmp($realIp, 'unknown') !== 0) {
-            return $realIp;
+        $ip = ($xForwardedFor = $Request->getHeaderLine('x-forwarded-for')) ? $xForwardedFor : $Request->getHeaderLine('x-real-ip');
+
+        if (empty($ip)) {
+            $servers = $Request->getServerParams();
+            if ( ! empty($servers['remote_addr'])) {
+                $ip = $servers['remote_addr'];
+            }
         }
 
-        // 值为空或 unknown 视为无效头，继续回落到下一来源
-
-        // X-Forwarded-For 在代理链多时可能有多段，且若配置成 $proxy_add_x_forwarded_for，最左段是客户端可伪造的
-        $xff = trim($Request->getHeaderLine('x-forwarded-for'));
-        if ($xff !== '') {
-            $ipArr = explode(',', $xff);
-            $candidate = trim(array_pop($ipArr));
-            if ($candidate !== '' && strcasecmp($candidate, 'unknown') !== 0) {
-                return $candidate;
+        $arr = explode(';', $ip);
+        foreach ($arr as $item) {
+            if ($item = trim($item)) {
+                $itemArr = explode(',', $item);
+                foreach ($itemArr as $value) {
+                    if (($value = trim($value)) && ! in_array($value, ['unknown'])) {
+                        return $value;
+                    }
+                }
             }
         }
 
@@ -594,7 +547,7 @@ if ( ! function_exists('notice')) {
     {
         // 富文本
         if ($title) {
-            config('ES_NOTIFY.driver') == 'feishu' ? feishu_textarea($title, $content, true, $name) : dingtalk_markdown($title, $content, true, $name);
+            config('ES_NOTIFY.driver') == 'feishu' ? feishu_textarea($content, true, $name) : dingtalk_markdown($title, $content, true, $name);
         } else {
             config('ES_NOTIFY.driver') == 'feishu' ? feishu_text($content, true, $name) : dingtalk_text($content, true, $name);
         }
@@ -666,23 +619,23 @@ if ( ! function_exists('feishu_text')) {
 
 
 if ( ! function_exists('feishu_textarea')) {
-    function feishu_textarea($title = '', $content = '', $at = true, $name = 'default')
+    function feishu_textarea($content = '', $at = true, $name = 'default')
     {
-        EsNotify::getInstance()->doesOne('feishu', new Textarea(array_merge([
+        EsNotify::getInstance()->doesOne('feishu', new Textarea([
             'content' => $content,
             'isAtAll' => $at
-        ], $title && is_string($title) ? ['title' => $title] : [])), $name);
+        ]), $name);
     }
 }
 
 
 if ( ! function_exists('feishu_card')) {
-    function feishu_card($title = '', $content = '', $at = true, $name = 'default')
+    function feishu_card($content = '', $at = true, $name = 'default')
     {
-        EsNotify::getInstance()->doesOne('feishu', new Card(array_merge([
+        EsNotify::getInstance()->doesOne('feishu', new Card([
             'content' => $content,
             'isAtAll' => $at
-        ], $title && is_string($title) ? ['title' => $title] : [])), $name);
+        ]), $name);
     }
 }
 
@@ -700,6 +653,183 @@ if ( ! function_exists('array_to_std')) {
 }
 
 
+if ( ! function_exists('convertip')) {
+    /**
+     * 官方网站　 http://www.cz88.net　请适时更新ip库
+     * 按照ip地址返回所在地区
+     * @param string $ip ip地址  如果为空就使用当前请求ip
+     * @param string $ipdatafile DAT文件完整路径
+     * @return string 广东省广州市 电信  或者  - Unknown
+     *
+     */
+    function convertip($ip = '', $ipdatafile = '')
+    {
+        $ipdatafile = $ipdatafile ?: config('IPDAT_PATH');
+        $ip = $ip ?: ip();
+        if (empty($ip)) {
+            return '- Empty';
+        }
+        if (is_numeric($ip)) {
+            $ip = long2ip($ip);
+        }
+        if ( ! $fd = @fopen($ipdatafile, 'rb')) {
+            return '- Invalid IP data file';
+        }
+
+        $ip = explode('.', $ip);
+        $ipNum = $ip[0] * 16777216 + $ip[1] * 65536 + $ip[2] * 256 + $ip[3];
+
+        if ( ! ($DataBegin = fread($fd, 4)) || ! ($DataEnd = fread($fd, 4))) return '';
+        @$ipbegin = implode('', unpack('L', $DataBegin));
+        if ($ipbegin < 0) $ipbegin += pow(2, 32);
+        @$ipend = implode('', unpack('L', $DataEnd));
+        if ($ipend < 0) $ipend += pow(2, 32);
+        $ipAllNum = ($ipend - $ipbegin) / 7 + 1;
+
+        $BeginNum = $ip2num = $ip1num = 0;
+        $ipAddr1 = $ipAddr2 = '';
+        $EndNum = $ipAllNum;
+
+        while ($ip1num > $ipNum || $ip2num < $ipNum) {
+            $Middle = intval(($EndNum + $BeginNum) / 2);
+
+            fseek($fd, $ipbegin + 7 * $Middle);
+            $ipData1 = fread($fd, 4);
+            if (strlen($ipData1) < 4) {
+                fclose($fd);
+                return '- System Error';
+            }
+            $ip1num = implode('', unpack('L', $ipData1));
+            if ($ip1num < 0) $ip1num += pow(2, 32);
+
+            if ($ip1num > $ipNum) {
+                $EndNum = $Middle;
+                continue;
+            }
+
+            $DataSeek = fread($fd, 3);
+            if (strlen($DataSeek) < 3) {
+                fclose($fd);
+                return '- System Error';
+            }
+            $DataSeek = implode('', unpack('L', $DataSeek . chr(0)));
+            fseek($fd, $DataSeek);
+            $ipData2 = fread($fd, 4);
+            if (strlen($ipData2) < 4) {
+                fclose($fd);
+                return '- System Error';
+            }
+            $ip2num = implode('', unpack('L', $ipData2));
+            if ($ip2num < 0) $ip2num += pow(2, 32);
+
+            if ($ip2num < $ipNum) {
+                if ($Middle == $BeginNum) {
+                    fclose($fd);
+                    return '- Unknown';
+                }
+                $BeginNum = $Middle;
+            }
+        }
+
+        $ipFlag = fread($fd, 1);
+        if ($ipFlag == chr(1)) {
+            $ipSeek = fread($fd, 3);
+            if (strlen($ipSeek) < 3) {
+                fclose($fd);
+                return '- System Error';
+            }
+            $ipSeek = implode('', unpack('L', $ipSeek . chr(0)));
+            fseek($fd, $ipSeek);
+            $ipFlag = fread($fd, 1);
+        }
+
+        if ($ipFlag == chr(2)) {
+            $AddrSeek = fread($fd, 3);
+            if (strlen($AddrSeek) < 3) {
+                fclose($fd);
+                return '- System Error';
+            }
+            $ipFlag = fread($fd, 1);
+            if ($ipFlag == chr(2)) {
+                $AddrSeek2 = fread($fd, 3);
+                if (strlen($AddrSeek2) < 3) {
+                    fclose($fd);
+                    return '- System Error';
+                }
+                $AddrSeek2 = implode('', unpack('L', $AddrSeek2 . chr(0)));
+                fseek($fd, $AddrSeek2);
+            } else {
+                fseek($fd, -1, SEEK_CUR);
+            }
+
+            while (($char = fread($fd, 1)) != chr(0))
+                $ipAddr2 .= $char;
+
+            $AddrSeek = implode('', unpack('L', $AddrSeek . chr(0)));
+            fseek($fd, $AddrSeek);
+
+            while (($char = fread($fd, 1)) != chr(0))
+                $ipAddr1 .= $char;
+        } else {
+            fseek($fd, -1, SEEK_CUR);
+            while (($char = fread($fd, 1)) != chr(0))
+                $ipAddr1 .= $char;
+
+            $ipFlag = fread($fd, 1);
+            if ($ipFlag == chr(2)) {
+                $AddrSeek2 = fread($fd, 3);
+                if (strlen($AddrSeek2) < 3) {
+                    fclose($fd);
+                    return '- System Error';
+                }
+                $AddrSeek2 = implode('', unpack('L', $AddrSeek2 . chr(0)));
+                fseek($fd, $AddrSeek2);
+            } else {
+                fseek($fd, -1, SEEK_CUR);
+            }
+            while (($char = fread($fd, 1)) != chr(0))
+                $ipAddr2 .= $char;
+        }
+        fclose($fd);
+
+        if (preg_match('/http/i', $ipAddr2)) {
+            $ipAddr2 = '';
+        }
+        return iconv('GBK', 'UTF-8', "$ipAddr1 $ipAddr2");
+    }
+}
+
+
+if ( ! function_exists('area')) {
+    /**
+     * @param string $ip
+     * @param int|null $num 为数字时返回地区数组中的一个成员；否则返回整个数组
+     * @return array|string [国家, 地区, 网络商]  或者其中一个成员
+     */
+    function area($ip = '', $num = 'all')
+    {
+        $str = convertip($ip);
+        if (preg_match('/中国|北京市|上海市|天津市|重庆市|河北省|山西省|辽宁省|吉林省|黑龙江省|江苏省|浙江省|安徽省|福建省|江西省|山东省|河南省|湖北省|湖南省|广东省|海南省|四川省|贵州省|云南省|陕西省|甘肃省|青海省|台湾省|香港|澳门|内蒙古|广西|宁夏|新疆|西藏/', $str)) {
+            // 业务需求：非大陆需要单独记录
+            if (preg_match('/台湾|香港|澳门/', $str)) {
+                $str = '中国' . mb_substr(trim($str), 0, 2);
+            } else {
+                // 可根据业务需求，添加后缀字，例如大陆
+                $str = '中国' . config('INLAND') . " $str";
+            }
+        }
+        $arr = explode(' ', $str);
+        // 删除国家外的多余内容
+        foreach (['美国' => '美国', '加拿大' => '加拿大', '荷兰' => '荷兰', '法属' => '法国', '荷属' => '荷兰', '美属' => '美国', '德国' => '德国', '日本' => '日本', '俄罗斯' => '俄罗斯', '南非' => '南非', '欧洲' => '欧洲地区', '泰国' => '泰国', '英国' => '英国', '韩国' => '韩国'] as $k => $v) {
+            if (stripos($arr[0], $k) === 0) {
+                $arr[0] = $v;
+                break;
+            }
+        }
+
+        return is_numeric($num) ? $arr[$num] : $arr;
+    }
+}
 
 if ( ! function_exists('geo')) {
     /**
@@ -708,10 +838,7 @@ if ( ! function_exists('geo')) {
      * @github https://github.com/tagphi/czdb_searcher_php
      * @website https://cz88.net/
      * @param string $ip
-     * @param int|string $num
-     *                      all：返回整个ip解析地址，数组格式
-     *                      isp：返回包含网络供应商的数组
-     *                      数字：返回ip解析地址中的指定索引成员
+     * @param int|string $num 为数字时返回地区数组中的一个成员；否则返回整个数组
      * @return string|array
      */
     function geo($ip = '', $num = 'all')
@@ -757,18 +884,11 @@ if ( ! function_exists('geo')) {
             $arr = explode("\t", $region);
             // 业务需求，港澳台跟大陆一样保持在第一级
             $str = str_replace(['中国–台湾', '中国–香港', '中国–澳门', '中国–'], ['中国台湾–台湾', '中国香港–香港', '中国澳门–澳门', '中国' . config('INLAND') . '–'], $arr[0]);
-
-            // 支持返回isp网络供应商,注意必须全等，0 == 'isp' 结果为true
-            if ($num === 'isp') {
-                $arr[0] = $str;
-                return $arr;
-            }
-
             $arr = explode('–', $str);
 
             return is_numeric($num) ? $arr[$num] : $arr;
         } catch (\Exception|\Throwable $e) {
-            $dbSearcher && $dbSearcher->close();
+            $dbSearcher->close();
             trace("geo: $ip error:" . $e->getMessage(), 'error');
             return is_numeric($num) ? '' : [];
         }
@@ -997,7 +1117,6 @@ if ( ! function_exists('sign')) {
     }
 }
 
-
 if ( ! function_exists('lan_sign')) {
     /**
      * 内网 API 的 md5 签名（request_lan_api、Crontab\Driver\Http 发请求时用）
@@ -1014,6 +1133,29 @@ if ( ! function_exists('lan_sign')) {
     }
 }
 
+if ( ! function_exists('lan_sign_nonce_pool')) {
+    /**
+     * nonce 校验使用的 Redis 池名：优先 LAN_API.nonce_pool 配置，其次当前模块自己的池（APP_MODULE），
+     * 最后取 config('REDIS') 的第一个池。池不存在时返回空串，调用方跳过 nonce 校验
+     * @return string
+     */
+    function lan_sign_nonce_pool(): string
+    {
+        $name = config('LAN_API.nonce_pool');
+        if (is_string($name) && $name !== '') {
+            return $name;
+        }
+        $pools = config('REDIS');
+        if ( ! is_array($pools) || empty($pools)) {
+            return '';
+        }
+        if (defined('APP_MODULE') && isset($pools[APP_MODULE])) {
+            return APP_MODULE;
+        }
+        $keys = array_keys($pools);
+        return (string)reset($keys);
+    }
+}
 
 if ( ! function_exists('lan_sign_verify')) {
     /**
@@ -1032,16 +1174,58 @@ if ( ! function_exists('lan_sign_verify')) {
         if ( ! is_string($sign) || $sign === '') {
             return false;
         }
-        return hash_equals(lan_sign($params, $key), $sign);
+        // 时间戳校验，防重放：只认 300 秒内的签名
+        // 新协议用 _time，避免覆盖业务参数里的 time；旧协议和旧 md5 规则仍然只看 time
+        $time = $params['_time'] ?? $params['time'] ?? null;
+        if ( ! is_numeric($time) || abs(time() - (int)$time) > 300) {
+            return false;
+        }
+        $key = $key ?: config('ENCRYPT.apikey');
+        if ( ! $key) {
+            throw new \Exception('Missing configuration: ENCRYPT.apikey');
+        }
+        $signOk = hash_equals(lan_sign($params, $key), $sign);
+        if ( ! $signOk) {
+            // 兼容旧规则 md5(encry . time . apikey)，供尚未升级的调用方过渡
+            $encry = $params['encry'] ?? '';
+            $legacyTime = $params['time'] ?? '';
+            $legacy = md5(
+                (is_scalar($encry) ? (string)$encry : '')
+                . (is_scalar($legacyTime) ? (string)$legacyTime : '')
+                . $key
+            );
+            $signOk = hash_equals($legacy, $sign);
+        }
+        if ( ! $signOk) {
+            return false;
+        }
+        // 带 nonce 的请求只允许使用一次；Redis 不可用时退回时间戳校验，不阻断业务
+        $nonce = $params['nonce'] ?? '';
+        if (is_string($nonce) && $nonce !== '') {
+            try {
+                $poolName = lan_sign_nonce_pool();
+                if ($poolName !== '') {
+                    $passed = RedisPool::invoke(function (Redis $redis) use ($nonce) {
+                        return (bool)$redis->set('lan_sign_nonce:' . md5($nonce), 1, ['NX', 'EX' => 600]);
+                    }, $poolName);
+                    // 池未注册时 invoke 返回 null，只有明确返回 false 才视为重复 nonce
+                    if ($passed === false) {
+                        return false;
+                    }
+                }
+            } catch (\Throwable $e) {
+                // ignore
+            }
+        }
+        return true;
     }
 }
-
 
 if ( ! function_exists('request_raw_params')) {
     /**
      * 调用方实际传来的参数（GET + 表单或 JSON），合并规则与 BaseControllerTrait::requestParams 相同
      * 验签不能用控制器的 $this->input：各项目可能在 httpOnRequestFunc 里改写 Request 的参数
-     * （如 LamUnit::utilityParam 会强制写入 ip、补 versioncode），这里读 Swoole 原始请求，不受这些改写影响
+     * 这里读 Swoole 原始请求，不受这些改写影响
      * @param Request|null $request 空则取当前协程的请求
      * @return array 不在 HTTP 请求里时返回空数组
      */
@@ -1145,18 +1329,15 @@ if ( ! function_exists('request_admin_api')) {
      * @param string $uri 地址
      * @param array $data 参数
      * @param string $method 请求方式
-     * @param string $encry 加密方式  rsa或md5之类的
-     * @param array $headers 头信息
-     * @param string $notice 通知的主体（飞书|钉钉|……）标识
-     * @param array $cfg 其它配置值，最终会传给 HttpRequest::request内使用
+     * @param string $encry 加密方式
      * @return array|bool
      */
-    function request_admin_api($uri, $data = [], $method = 'GET', $encry = 'rsa', $headers = [], $notice = 'default', $cfg = [])
+    function request_admin_api($uri, $data = [], $method = 'GET', $encry = 'rsa')
     {
         // 如果有其它逻辑处理，可在此单独写。甚至可在APP级别重写本函数
         // .....
 
-        return request_lan_api('admin', $uri, $data, $method, $encry, $headers, $notice, $cfg);
+        return request_lan_api('admin', $uri, $data, $method, $encry);
     }
 }
 
@@ -1166,18 +1347,15 @@ if ( ! function_exists('request_sdk_api')) {
      * @param string $uri 地址
      * @param array $data 参数
      * @param string $method 请求方式
-     * @param string $encry 加密方式  rsa或md5之类的
-     * @param array $headers 头信息
-     * @param string $notice 通知的主体（飞书|钉钉|……）标识
-     * @param array $cfg 其它配置值，最终会传给 HttpRequest::request内使用
+     * @param string $encry 加密方式
      * @return array|bool
      */
-    function request_sdk_api($uri, $data = [], $method = 'GET', $encry = 'md5', $headers = [], $notice = 'default', $cfg = [])
+    function request_sdk_api($uri, $data = [], $method = 'GET', $encry = 'md5')
     {
         // 如果有其它逻辑处理，可在此单独写。甚至可在APP级别重写本函数
         // .....
 
-        return request_lan_api('sdk', $uri, $data, $method, $encry, $headers, $notice, $cfg);
+        return request_lan_api('sdk', $uri, $data, $method, $encry);
     }
 }
 
@@ -1187,18 +1365,15 @@ if ( ! function_exists('request_log_api')) {
      * @param string $uri 地址
      * @param array $data 参数
      * @param string $method 请求方式
-     * @param string $encry 加密方式  rsa或md5之类的
-     * @param array $headers 头信息
-     * @param string $notice 通知的主体（飞书|钉钉|……）标识
-     * @param array $cfg 其它配置值，最终会传给 HttpRequest::request内使用
+     * @param string $encry 加密方式
      * @return array|bool
      */
-    function request_log_api($uri, $data = [], $method = 'GET', $encry = 'md5', $headers = [], $notice = 'default', $cfg = [])
+    function request_log_api($uri, $data = [], $method = 'GET', $encry = 'md5')
     {
         // 如果有其它逻辑处理，可在此单独写。甚至可在APP级别重写本函数
         // .....
 
-        return request_lan_api('log', $uri, $data, $method, $encry, $headers, $notice, $cfg);
+        return request_lan_api('log', $uri, $data, $method, $encry);
     }
 }
 
@@ -1208,18 +1383,15 @@ if ( ! function_exists('request_pay_api')) {
      * @param string $uri 地址
      * @param array $data 参数
      * @param string $method 请求方式
-     * @param string $encry 加密方式  rsa或md5之类的
-     * @param array $headers 头信息
-     * @param string $notice 通知的主体（飞书|钉钉|……）标识
-     * @param array $cfg 其它配置值，最终会传给 HttpRequest::request内使用
+     * @param string $encry 加密方式
      * @return array|bool
      */
-    function request_pay_api($uri, $data = [], $method = 'GET', $encry = 'md5', $headers = [], $notice = 'default', $cfg = [])
+    function request_pay_api($uri, $data = [], $method = 'GET', $encry = 'md5')
     {
         // 如果有其它逻辑处理，可在此单独写。甚至可在APP级别重写本函数
         // .....
 
-        return request_lan_api('pay', $uri, $data, $method, $encry, $headers, $notice, $cfg);
+        return request_lan_api('pay', $uri, $data, $method, $encry);
     }
 }
 
@@ -1231,34 +1403,13 @@ if ( ! function_exists('request_lan_api')) {
      * @param string $uri 地址
      * @param array $data 参数
      * @param string $method 请求方式
-     * @param string $encry 加密方式  rsa或md5之类的
+     * @param string $encry 加密方式
      * @param array $headers 头信息
-     * @param string $notice 通知的主体（飞书|钉钉|……）标识
-     * @param array $cfg 其它配置值，最终会传给 HttpRequest::request内使用
      * @return array|bool
      */
-    function request_lan_api($lan_key, $uri, $data = [], $method = 'GET', $encry = 'md5', $headers = [], $notice = 'default', $cfg = [])
+    function request_lan_api($lan_key, $uri, $data = [], $method = 'GET', $encry = 'md5', $headers = [])
     {
         $method = strtoupper($method);
-        /**
-         * 配置的结构可参考如下： ip为服务器的内网IP（建议填固定的服务器，不受减服影响的那种），多组可实现类似负载的效果
-         {
-            "produce": {
-                 // 1. array：多个ip或域名，随机抽一个请求
-                 // 2. string: 直接请求
-                 // 3. 协议可带可不带，不带则默认http
-                 "ip": [
-                     "172.16.32.16",
-                     "172.16.32.17"
-                 ],
-                "domain": "inland-pay.xxx.xxx"
-             },
-             "test": {
-                 "ip": 'https://xxxx.xxx',
-                "domain": "test-inland-pay.xxx.xxx"
-             }
-         }
-         */
         $lan = sysinfo($lan_key . '_lan');
         $lan = $lan[get_mode()] ?? config(strtoupper($lan_key . '_lan'));
         if ( ! $lan) {
@@ -1266,55 +1417,68 @@ if ( ! function_exists('request_lan_api')) {
             return false;
         }
 
-        // 参数加密
-        switch (strtolower($encry)) {
-            case 'rsa':
-                // es-utility里默认有验证rsa的（仅验签，没做阻拦）
-                $openssl = LamOpenssl::getInstance();
-                $params = [
-                    'encry' => 'rsa',
-                    config('RSA.key') => $openssl->encrypt(json_encode($data))
-                ];
-                break;
-
-            // 注意这种方式为了安全，记得在服务提供方的代码里写验签
-            case 'md5':
-                $params = $data + [
-                        'encry' => 'md5',
-                        'time' => time(),
+        // 参数加密：每次发送/重试都重新生成 _time/nonce/sign，避免重试复用 nonce 被当成重放
+        // 协议字段用 _time，不覆盖业务参数里可能存在的 time
+        $encryLower = strtolower($encry);
+        if ( ! in_array($encryLower, ['rsa', 'md5'], true)) {
+            notice("{$lan_key} API请求失败，未知的加密协议$encry");
+            return false;
+        }
+        $buildParams = function () use ($encryLower, $data) {
+            switch ($encryLower) {
+                case 'rsa':
+                    // 明文里带签名、时间戳和随机串，接收方解密后必须校验，防止只用公钥加密伪造报文
+                    $openssl = LamOpenssl::getInstance();
+                    $payload = $data;
+                    $payload['encry'] = 'rsa';
+                    $payload['_time'] = time();
+                    $payload['nonce'] = bin2hex(random_bytes(16));
+                    $payload['sign'] = lan_sign($payload);
+                    return [
+                        'encry' => 'rsa',
+                        config('RSA.key') => $openssl->encrypt(json_encode($payload))
                     ];
-                // 验签见 lan_sign_verify
-                $params['sign'] = lan_sign($params);
-                break;
 
-            default:
-                notice("{$lan_key} API请求失败，未知的加密协议$encry");
-                return false;
-        }
-
-        // 支持字符串和数组配置
-        $lanIp = is_array($lan['ip']) ? ($lan['ip'][array_rand($lan['ip'])]) : $lan['ip'];
-        // 支持带协议
-        $url = is_http_protocol($lanIp) ? $lanIp : "http://{$lanIp}{$uri}";
-
-        $cfg = array_merge($cfg, [
-            'keyword' => $lan_key,
-            'retryCallback' => function ($code, $res, $org) {
-                return ($res['code'] ?? 0) == 200;
+                // 注意这种方式为了安全，记得在服务提供方的代码里写验签
+                default:
+                    $params = $data;
+                    $params['encry'] = 'md5';
+                    $params['_time'] = time();
+                    $params['nonce'] = bin2hex(random_bytes(16));
+                    // 验签见 lan_sign_verify
+                    $params['sign'] = lan_sign($params);
+                    return $params;
             }
-        ]);
+        };
 
-        try {
-            $res = hcurl($url, $params, $method, ['Host' => $lan['domain']] + $headers, $cfg);
-            return $res['result'];
-        } catch (\Exception $e) {
-            notice($e->getMessage(), null, $notice);
-            if ($cfg['throw'] ?? true) {
-                throw $e;
-            } else {
-                return false;
+        $url = 'http://' . $lan['ip'][array_rand($lan['ip'])] . $uri;
+        $headers += ['Host' => $lan['domain']];
+        // 保持原 hcurl 默认的失败重试次数（3 次），但每次重试都重新生成 _time/nonce/sign
+        $retryTimes = 3;
+        for ($attempt = 0; $attempt <= $retryTimes; $attempt++) {
+            $params = $buildParams();
+            try {
+                $res = hcurl($url, $params, $method, $headers, [
+                    'keyword' => $lan_key,
+                    'retryTimes' => 0,
+                    'retryCallback' => function ($code, $res, $org) {
+                        return ($res['code'] ?? 0) == 200;
+                    }]);
+                return $res['result'];
+            } catch (\Throwable $e) {
+                if ($attempt >= $retryTimes) {
+                    notice($e->getMessage());
+                    return false;
+                }
+                // 与原 hcurl 默认重试间隔保持一致（0.5 秒）
+                if (class_exists(\Swoole\Coroutine::class) && \Swoole\Coroutine::getCid() > 0) {
+                    \Swoole\Coroutine::sleep(0.5);
+                } else {
+                    usleep(500000);
+                }
             }
         }
+        return false;
     }
 }
 
@@ -1657,261 +1821,3 @@ if ( ! function_exists('curl')) {
     }
 }
 
-
-if ( ! function_exists('call_phone')) {
-    /**
-     * 拨打指定用户组电话
-     * @document https://www.ccloudalarm.com/alert
-     * @param string $content 接听后播报的内容
-     * @param array $config 配置数组
-     * @return void
-     * @throws \EasySwoole\HttpClient\Exception\InvalidUrl
-     */
-    function call_phone($content = '', $config = [])
-    {
-        if (empty($config)) {
-            return;
-        }
-        $url = "https://www.ccloudalarm.com/api/v1/system/send_phone_alarm/";
-
-        $params = [
-            'receiver' => $config['receiver'], // 号码或者用户组
-            'type' => 'phone',
-            'title' => $config['title'] ?? '告警电话',
-            'token' => $config['token'],
-            'content' => $content,
-        ];
-        $resp = hcurl($url, $params, 'json', ['token' => $config['token']], ['resultType' => '', 'retryTimes' => 0, 'throw' => false]);
-        $level = $resp->getStatusCode() === 200 ? 'info' : 'error';
-        trace("[call_phone]params=" . var_export($params, true) . ',resp=' . var_export($resp->getBody(), true), $level);
-    }
-}
-
-
-if ( ! function_exists('call_sms')) {
-    /**
-     * 短信通知
-     * @document https://www.ccloudalarm.com/alert
-     * @param string $title 短信标题(文档有但是收到短信没看到)
-     * @param string $content 短信通知内容
-     * @param array $config 配置数组
-     * @return void
-     * @throws \EasySwoole\HttpClient\Exception\InvalidUrl
-     */
-    function call_sms($title = '', $content = '', $config = [])
-    {
-        if (empty($config)) {
-            return;
-        }
-        $url = "https://www.ccloudalarm.com/api/v1/system/send_sms_alarm/?token=$config[token]";
-
-        $params = [
-            'receiver' => $config['receiver'], // 号码或者用户组
-            'type' => 'sms',
-            'title' => $title,
-            'content' => $content,
-        ];
-
-        $resp = hcurl($url, $params, 'json', ['token' => $config['token']], ['resultType' => '', 'retryTimes' => 0, 'throw' => false]);
-        $level = $resp->getStatusCode() === 200 ? 'info' : 'error';
-        trace("[call_sms]params=" . var_export($params, true) . ',resp=' . var_export($resp->getBody(), true), $level);
-    }
-}
-
-if ( ! function_exists('is_http_protocol')) {
-    /**
-     * 判断url是否http协议
-     * @param string $url
-     * @return bool
-     */
-    function is_http_protocol($url): bool
-    {
-        return strpos($url, 'http://') === 0 || strpos($url, 'https://') === 0;
-    }
-}
-
-if ( ! function_exists('is_stress_test')) {
-    /**
-     * 是否为压测环境：压测环境的 env.php 里会定义 STRESS_TEST 常量
-     * 压测工具无法构造真实加密参数，压测环境下解密失败不中断请求，直接把原始参数当作业务参数使用
-     * @return bool
-     */
-    function is_stress_test(): bool
-    {
-        return defined('STRESS_TEST') && STRESS_TEST;
-    }
-}
-
-
-if ( ! function_exists('trace_limit')) {
-    /**
-     * 限频日志：同一 $key 在本进程内 $interval 秒内只写一次，期间被省略的条数附在下一条日志里
-     * 用于高频失败场景（依赖不可用、非法参数刷量），避免每个请求都加锁写盘
-     * @param string $key 限频标识
-     * @param string|array $log
-     * @param string $level
-     * @param string $category
-     * @param int $interval 秒
-     * @return void
-     */
-    function trace_limit(string $key, $log = '', $level = 'error', $category = 'debug', int $interval = 60)
-    {
-        static $last = [], $suppressed = [];
-        $now = time();
-        if (isset($last[$key]) && $now - $last[$key] < $interval) {
-            $suppressed[$key] = ($suppressed[$key] ?? 0) + 1;
-            return;
-        }
-        $last[$key] = $now;
-        if ( ! empty($suppressed[$key])) {
-            is_scalar($log) or $log = json_encode($log, JSON_UNESCAPED_UNICODE);
-            $log .= "（上次记录后同类日志另有 {$suppressed[$key]} 条已省略）";
-            $suppressed[$key] = 0;
-        }
-        trace($log, $level, $category);
-    }
-}
-
-if ( ! function_exists('curl_hook_flag')) {
-    /**
-     * 该用哪个 curl 协程 Hook 标志，供 Runtime::enableCoroutine() 使用
-     * 只开 curl：项目里的 Redis、MySQL、EasySwoole HttpClient 都是 Swoole 协程客户端，不依赖 TCP/SSL Hook；
-     * 用 curl 的是腾讯云、阿里云 SDK（Guzzle）
-     * @param bool $fallback 没有 curl-native 时是否退回 SWOOLE_HOOK_CURL
-     *   消费进程可以退：同步请求够用，但退回后不支持 curl_multi，不要用 Guzzle 的异步请求（sendAsync、Pool 等）；
-     *   HTTP worker 不退：并发高，退回后遇到 curl_multi 会出问题
-     * @return int 没有可用的标志时返回 0
-     */
-    function curl_hook_flag(bool $fallback = true): int
-    {
-        // 没编译 curl-native 时 NATIVE_CURL 常量也可能有、但不起作用，要按类判断
-        if (defined('SWOOLE_HOOK_NATIVE_CURL') && class_exists(\Swoole\Coroutine\Curl\Exception::class)) {
-            return SWOOLE_HOOK_NATIVE_CURL;
-        }
-        return ($fallback && defined('SWOOLE_HOOK_CURL')) ? SWOOLE_HOOK_CURL : 0;
-    }
-}
-
-if ( ! function_exists('go_safe')) {
-    /**
-     * 等同 go()，但兜住闭包里的所有异常
-     * Swoole 4.8 下协程里未捕获的异常会让整个 worker 退出（容器实测），同进程正在处理的请求一起丢失
-     * 同一位置的异常 10 秒内只记一次日志
-     * @param callable $fn
-     * @return int|false 协程 ID
-     */
-    function go_safe(callable $fn)
-    {
-        return go(function () use ($fn) {
-            try {
-                $fn();
-            } catch (\Throwable $e) {
-                trace_limit('go_safe_' . md5($e->getFile() . $e->getLine()), "协程异常：{$e->getMessage()} at {$e->getFile()}:{$e->getLine()}", 'error', 'debug', 10);
-            }
-        });
-    }
-}
-
-if ( ! function_exists('exception_is_sensitive')) {
-    /**
-     * 判断异常文案是否可能包含敏感信息（服务器路径、内网地址、库表结构、连接信息、堆栈等）
-     * 命中任一规则即视为敏感，不能原样返回给客户端
-     * 项目可通过配置 EXCEPTION_SENSITIVE.class（类名前缀）、EXCEPTION_SENSITIVE.pattern（正则）追加规则
-     * @param Throwable $throwable
-     * @return bool
-     */
-    function exception_is_sensitive(\Throwable $throwable): bool
-    {
-        // PHP 引擎错误（TypeError、ParseError、ArgumentCountError 等）的文案通常带文件绝对路径和行号
-        if ($throwable instanceof \Error) {
-            return true;
-        }
-
-        // 框架与扩展层的异常（MySQL、Redis、连接池、Swoole、HTTP 客户端等），文案常带地址、库表或 SQL 细节
-        $classes = array_merge(
-            ['EasySwoole\\', 'Swoole\\', 'PDO', 'mysqli', 'Redis', 'GuzzleHttp\\'],
-            (array)config('EXCEPTION_SENSITIVE.class')
-        );
-        $className = ltrim(get_class($throwable), '\\');
-        foreach ($classes as $prefix) {
-            if ($prefix && stripos($className, $prefix) === 0) {
-                return true;
-            }
-        }
-
-        $message = $throwable->getMessage();
-        if (defined('EASYSWOOLE_ROOT') && strpos($message, EASYSWOOLE_ROOT) !== false) {
-            return true;
-        }
-        $patterns = array_merge(
-            [
-                // 文件路径
-                '/\.php\b/i',
-                // IPv4 地址
-                '/\b\d{1,3}(\.\d{1,3}){3}\b/',
-                // 数据库错误
-                '/SQLSTATE|SQL syntax|doesn\'t exist|Unknown column|Access denied|Duplicate entry|Deadlock|Lock wait timeout/i',
-                // 存储组件名称，通常意味着连接或执行失败的底层信息
-                '/\b(mysql|mysqli|redis|clickhouse|mongodb|elasticsearch)\b/i',
-                // 堆栈
-                '/Stack trace|#\d+ \S+\(\d+\)/',
-            ],
-            (array)config('EXCEPTION_SENSITIVE.pattern')
-        );
-        foreach ($patterns as $pattern) {
-            if ($pattern && preg_match($pattern, $message)) {
-                return true;
-            }
-        }
-        return false;
-    }
-}
-
-if ( ! function_exists('exception_default_message')) {
-    /**
-     * 系统异常时返回给客户端的通用文案
-     * @return string
-     */
-    function exception_default_message(): string
-    {
-        try {
-            $message = lang(\WonderGame\EsUtility\Common\Languages\Dictionary::BASECONTROLLERTRAIT_1);
-        } catch (\Throwable $e) {
-            // 未注册语言包或缺少该常量时 translate 会抛异常，不能让兜底逻辑本身再出错
-            $message = '';
-        }
-        if ( ! is_string($message) || $message === '' || $message === \WonderGame\EsUtility\Common\Languages\Dictionary::BASECONTROLLERTRAIT_1) {
-            $message = Code::getReasonPhrase(Code::CODE_INTERNAL_SERVER_ERROR);
-        }
-        return $message;
-    }
-}
-
-if ( ! function_exists('exception_message')) {
-    /**
-     * 获取可以返回给客户端的异常文案，任何情况下都不包含堆栈
-     *   1. 业务异常（HttpParamException、WarnException）原样返回
-     *   2. 配置 SHOW_EXCEPTION_MSG 为 true 时原样返回；未配置时默认非 produce 环境原样返回
-     *   3. $allowPlain 为 true 时，非敏感的普通异常原样返回（后台常用 \Exception 传递提示文案）
-     *   4. 其余返回通用文案
-     * @param Throwable $throwable
-     * @param bool $allowPlain
-     * @return string
-     */
-    function exception_message(\Throwable $throwable, bool $allowPlain = false): string
-    {
-        $message = $throwable->getMessage();
-        if ($throwable instanceof HttpParamException || $throwable instanceof \WonderGame\EsUtility\Common\Exception\WarnException) {
-            return $message;
-        }
-
-        $show = config('SHOW_EXCEPTION_MSG');
-        if (is_null($show)) {
-            $show = ! is_env('produce');
-        }
-        if ($show || ($allowPlain && ! exception_is_sensitive($throwable))) {
-            return $message;
-        }
-        return exception_default_message();
-    }
-}
