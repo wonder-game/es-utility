@@ -82,8 +82,9 @@ class Crontab extends AbstractCronTask
             return;
         }
 
-        $namespace = $config['namespace'] ?: '\\App\\Crontab';
-        $namespace = rtrim($namespace, '\\') . '\\';
+        // eclass 会去掉前导反斜杠再比较，命名空间也要统一去掉前导反斜杠并带结尾反斜杠
+        $namespace = trim((string)$config['namespace'], '\\') ?: 'App\\Crontab';
+        $namespace = $namespace . '\\';
 
         $task = TaskManager::getInstance();
 
