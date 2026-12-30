@@ -65,6 +65,8 @@ class Shlianlu extends Base
         unset($params['type'], $params['parentId']);
 
         $phoneNumberSet = is_string($to) ? [$to] : $to;
+        // 告警日志里带上号码，方便定位是哪个手机号的问题
+        $phoneNumbers = implode(',', $phoneNumberSet);
         $templateParamSet = array_values(array_map('strval', $params));
         $templateId = is_array($this->templateId) ? ($this->templateId[$type] ?? $this->templateId['-1']) : $this->templateId;
 
@@ -108,11 +110,11 @@ class Shlianlu extends Base
 
             $isSuccess = isset($result['status']) && $result['status'] === '00';
             if ( ! $isSuccess) {
-                notice_limit(__METHOD__ . ':' . __LINE__, '联麓短信发送失败: ' . $str);
+                notice_limit(__METHOD__ . ':' . __LINE__, "联麓短信发送失败: $str 号码:$phoneNumbers");
             }
             return $isSuccess;
         } catch (\Exception $error) {
-            $msg = '联麓短信发送失败: ' . $error->__toString();
+            $msg = "联麓短信发送失败: {$error->__toString()} 号码:$phoneNumbers";
             is_callable($endFn) && $endFn($msg, $error->getCode());
             notice_limit(__METHOD__ . ':' . __LINE__, $msg);
             return false;

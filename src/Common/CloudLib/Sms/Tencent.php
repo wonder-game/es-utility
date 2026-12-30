@@ -38,6 +38,8 @@ class Tencent extends Base
     public function send($to = [], array $params = [], bool $ingo = false)
     {
         $this->phoneNumberSet = is_string($to) ? [$to] : $to;
+        // 告警日志里带上号码，方便定位是哪个手机号的问题
+        $phoneNumbers = implode(',', $this->phoneNumberSet);
 
         $type = $params['type'];
         $parentId = $ingo ? ($params['parentId'] ?: '') : null;
@@ -82,7 +84,7 @@ class Tencent extends Base
             $endFn($array);
 
             if (isset($array['Error'])) {
-                notice_limit(__METHOD__ . ':' . __LINE__, "腾讯云发送失败1: $str");
+                notice_limit(__METHOD__ . ':' . __LINE__, "腾讯云发送失败1: $str 号码:$phoneNumbers");
                 return false;
             }
 
@@ -90,7 +92,7 @@ class Tencent extends Base
             // 只看 Error 会把失败当成功：队列不重试、统计记成 sent、用户收不到短信
             $statusSet = $array['SendStatusSet'] ?? [];
             if ( ! $statusSet) {
-                notice_limit(__METHOD__ . ':' . __LINE__ . ':empty', "腾讯云发送失败3: 返回里没有 SendStatusSet $str");
+                notice_limit(__METHOD__ . ':' . __LINE__ . ':empty', "腾讯云发送失败3: 返回里没有 SendStatusSet $str 号码:$phoneNumbers");
                 return false;
             }
             foreach ($statusSet as $item) {
@@ -105,7 +107,7 @@ class Tencent extends Base
             }
             return true;
         } catch (TencentCloudSDKException $e) {
-            $msg = '腾讯云短信发送失败2: ' . $e->__toString();
+            $msg = "腾讯云短信发送失败2: {$e->__toString()} 号码:$phoneNumbers";
             is_callable($endFn) && $endFn($msg, $e->getCode());
             notice_limit(__METHOD__ . ':' . __LINE__, $msg);
             return false;
