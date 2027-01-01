@@ -541,10 +541,11 @@ if ( ! function_exists('verify_token')) {
             $query = $request ? $request->getUri()->getQuery() : '';
             $method = $request ? $request->getMethod() : '-';
             $tokenStr = is_scalar($token) ? (string)$token : json_encode($token, JSON_UNESCAPED_UNICODE);
+            $region = ip_region($clientIp);
             notice_limit(
                 "token_type:{$clientIp}:{$path}",
                 "服务器：" . config('SERVNAME') . "\n请求方式：{$method}\n请求路径：{$path}" . ($query !== '' ? "?{$query}" : '')
-                . "\n请求IP：{$clientIp}\n{$jk} 参数：{$tokenStr}",
+                . "\n请求IP：{$clientIp}" . ($region !== '' ? "（{$region}）" : '') . "\n{$jk} 参数：{$tokenStr}",
                 '疑似探测：token 参数类型非法'
             );
             throw new HttpParamException('token参数非法', Code::CODE_BAD_REQUEST);
@@ -904,6 +905,22 @@ if ( ! function_exists('geo')) {
             trace_limit("geo_error_$dbFile", "geo: $ip error:" . $e->getMessage(), 'error');
             return is_numeric($num) ? '' : [];
         }
+    }
+}
+
+if ( ! function_exists('ip_region')) {
+    /**
+     * 获取IP所属地区文本，基于 geo() 查询，失败或非法IP返回空字符串
+     * @param string $ip
+     * @return string 如 "中国 广东 深圳"
+     */
+    function ip_region($ip = '')
+    {
+        if ( ! is_string($ip) || $ip === '' || ! function_exists('geo')) {
+            return '';
+        }
+        $area = geo($ip);
+        return is_array($area) ? implode(' ', array_filter($area)) : '';
     }
 }
 

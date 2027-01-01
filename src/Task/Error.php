@@ -35,6 +35,11 @@ class Error implements TaskInterface
 
             $driver = config('ES_NOTIFY.driver') ?: 'dingTalk';
 
+            // 请求IP附带所属地区，如 "1.2.3.4（美国 加利福尼亚 洛杉矶）"
+            $ipText = (string)($this->data['ip'] ?? '');
+            $region = ip_region($ipText);
+            $ipText = $ipText !== '' ? $ipText . ($region !== '' ? "（{$region}）" : '') : '-';
+
             switch ($driver) {
                 case 'feishu': // 飞书 card
 
@@ -48,7 +53,7 @@ class Error implements TaskInterface
                         'project' => $servername,
                         'datetime' => date(DateUtils::FULL),
                         'trigger' => $this->data['trigger'] ?? '',
-                        'ip' => $this->data['ip'] ?? '',
+                        'ip' => $ipText,
                         'filename' => "{$this->data['file']} 第 {$this->data['line']} 行",
                         'content' => $message,
                         'isAtAll' => true
@@ -63,7 +68,7 @@ class Error implements TaskInterface
                         "- 文 件：{$this->data['file']} 第 {$this->data['line']} 行",
                         "- 详 情：" . $this->data['message'] ?? '',
                         '- 触发方式： ' . $this->data['trigger'] ?? '',
-                        '- 请求IP： ' . (($this->data['ip'] ?? '') ?: '-'),
+                        '- 请求IP： ' . $ipText,
                     ];
 
                     foreach ($this->merge as $key => $value) {
@@ -82,7 +87,7 @@ class Error implements TaskInterface
             EsNotify::getInstance()->doesOne($driver, $Message);
 
             $message = "$title: {$this->data['message']}, 文件 {$this->data['file']} 第 {$this->data['line']} 行"
-                . ( ! empty($this->data['ip']) ? ", 请求IP {$this->data['ip']}" : '');
+                . ( ! empty($this->data['ip']) ? ", 请求IP {$ipText}" : '');
             wechat_warning($message);
         }
     }
