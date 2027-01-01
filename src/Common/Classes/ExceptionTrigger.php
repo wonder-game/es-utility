@@ -72,10 +72,29 @@ class ExceptionTrigger implements TriggerInterface
         if ($this->isIgnored($eMsg['message'] ?? '', $eMsg['file'] ?? '')) {
             return;
         }
+        // 在请求协程内取客户端IP，任务进程里已拿不到 Request
+        $eMsg['ip'] = $this->clientIp();
         if ($this->isLimited($trigger, $eMsg)) {
             return;
         }
         $this->report($trigger, $eMsg);
+    }
+
+    /**
+     * 获取当前请求的客户端IP，非 HTTP 场景返回空字符串
+     * @return string
+     */
+    protected function clientIp(): string
+    {
+        if ( ! function_exists('ip')) {
+            return '';
+        }
+        try {
+            $ip = ip();
+            return is_string($ip) ? $ip : '';
+        } catch (\Throwable $e) {
+            return '';
+        }
     }
 
     /**
@@ -110,7 +129,8 @@ class ExceptionTrigger implements TriggerInterface
         }
 
         $message = is_scalar($eMsg['message'] ?? '') ? (string)($eMsg['message'] ?? '') : json_encode($eMsg['message'], JSON_UNESCAPED_UNICODE);
-        $key = md5($trigger . ($eMsg['file'] ?? '') . ($eMsg['line'] ?? '') . mb_substr($message, 0, 200));
+        // 按 IP 分桶限频，避免不同来源的探测互相压制导致后续 IP 看不到告警
+        $key = md5($trigger . ($eMsg['file'] ?? '') . ($eMsg['line'] ?? '') . mb_substr($message, 0, 200) . '|' . ($eMsg['ip'] ?? ''));
         $now = time();
         if (isset(static::$last[$key]) && $now - static::$last[$key] < $interval) {
             static::$suppressed[$key] = (static::$suppressed[$key] ?? 0) + 1;

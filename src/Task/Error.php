@@ -48,6 +48,7 @@ class Error implements TaskInterface
                         'project' => $servername,
                         'datetime' => date(DateUtils::FULL),
                         'trigger' => $this->data['trigger'] ?? '',
+                        'ip' => $this->data['ip'] ?? '',
                         'filename' => "{$this->data['file']} 第 {$this->data['line']} 行",
                         'content' => $message,
                         'isAtAll' => true
@@ -62,6 +63,7 @@ class Error implements TaskInterface
                         "- 文 件：{$this->data['file']} 第 {$this->data['line']} 行",
                         "- 详 情：" . $this->data['message'] ?? '',
                         '- 触发方式： ' . $this->data['trigger'] ?? '',
+                        '- 请求IP： ' . (($this->data['ip'] ?? '') ?: '-'),
                     ];
 
                     foreach ($this->merge as $key => $value) {
@@ -79,7 +81,8 @@ class Error implements TaskInterface
 
             EsNotify::getInstance()->doesOne($driver, $Message);
 
-            $message = "$title: {$this->data['message']}, 文件 {$this->data['file']} 第 {$this->data['line']} 行";
+            $message = "$title: {$this->data['message']}, 文件 {$this->data['file']} 第 {$this->data['line']} 行"
+                . ( ! empty($this->data['ip']) ? ", 请求IP {$this->data['ip']}" : '');
             wechat_warning($message);
         }
     }
@@ -101,7 +104,8 @@ class Error implements TaskInterface
             return false;
         }
         $time = time();
-        $strId = md5($file);
+        // 同一个文件（同一IP）出错，N分钟内不重复发送
+        $strId = md5($file . '|' . ($this->data['ip'] ?? ''));
         $chkFile = config('LOG.dir') . '/checktime.data';
         File::touchFile($chkFile, false);
         $content = file_get_contents($chkFile);

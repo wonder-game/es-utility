@@ -164,6 +164,7 @@ trait BaseControllerTrait
                         'message' => $message,
                         'file' => $throwable->getFile(),
                         'line' => $throwable->getLine(),
+                        'ip' => ip() ?: '',
                     ], $throwable->getData())
             );
         } else {

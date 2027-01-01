@@ -46,6 +46,12 @@ class CardError extends Base
     protected $trigger = '';
 
     /**
+     * 请求来源IP，非HTTP场景为空
+     * @var string
+     */
+    protected $ip = '';
+
+    /**
      * 文件
      * @var string
      */
@@ -143,6 +149,37 @@ class CardError extends Base
                     ],
                     [
                         "tag" => "hr"
+                    ],
+                    [
+                        "tag" => "column_set",
+                        "flex_mode" => "none",
+                        "horizontal_spacing" => "default",
+                        "background_style" => "default",
+                        "columns" => [
+                            [
+                                "tag" => "column",
+                                "elements" => [
+                                    [
+                                        "tag" => "div",
+                                        "text" => [
+                                            "tag" => "plain_text",
+                                            "content" => "请求IP: " . ($this->ip !== '' ? $this->ip : '-'),
+                                            "text_size" => "normal",
+                                            "text_align" => "left",
+                                            "text_color" => "default"
+                                        ],
+                                        "icon" => [
+                                            "tag" => "standard_icon",
+                                            "token" => "location_outlined",
+                                            "color" => "grey"
+                                        ]
+                                    ]
+                                ],
+                                "width" => "weighted",
+                                "weight" => 1
+                            ]
+                        ],
+                        "margin" => "16px 0px 0px 0px"
                     ],
                     [
                         "tag" => "column_set",
