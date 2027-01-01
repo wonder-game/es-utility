@@ -533,6 +533,22 @@ if ( ! function_exists('verify_token')) {
         if ( ! $token) {
             throw new HttpParamException('缺少token', Code::CODE_BAD_REQUEST);
         }
+        // 非字符串（如 ?token[]=1 这类数组探测）直接拦截：继续传给 base64_decode 会报 PHP 类型错误刷满错误日志
+        // 这类请求几乎都是恶意探测，单独推一条飞书告警（带IP和参数），限频防止被刷屏
+        if ( ! is_string($token)) {
+            $clientIp = ip() ?: '-';
+            $path = $request ? $request->getUri()->getPath() : '-';
+            $query = $request ? $request->getUri()->getQuery() : '';
+            $method = $request ? $request->getMethod() : '-';
+            $tokenStr = is_scalar($token) ? (string)$token : json_encode($token, JSON_UNESCAPED_UNICODE);
+            notice_limit(
+                "token_type:{$clientIp}:{$path}",
+                "服务器：" . config('SERVNAME') . "\n请求方式：{$method}\n请求路径：{$path}" . ($query !== '' ? "?{$query}" : '')
+                . "\n请求IP：{$clientIp}\n{$jk} 参数：{$tokenStr}",
+                '疑似探测：token 参数类型非法'
+            );
+            throw new HttpParamException('token参数非法', Code::CODE_BAD_REQUEST);
+        }
         if ( ! $key) {
             return $token;
         }
