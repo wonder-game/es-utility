@@ -2,32 +2,15 @@
 
 namespace WonderGame\EsUtility\HttpController\Api;
 
+/**
+ * 已下线：原 list()/update() 允许通过 HTTP（md5/rsa 加密报文）远程读取和修改 crontab 表。
+ * 保留空 trait 仅用于兼容可能存在的 use 引用，任何请求在 onRequest 阶段直接 404。
+ */
 trait CrontabTrait
 {
     protected function onRequest(?string $action): ?bool
     {
-        return parent::onRequest($action) && ! empty($this->rsa);
-    }
-
-    public function list()
-    {
-        /** @var \App\Model\Admin\Crontab $Crontab */
-        $Crontab = model_admin('Crontab');
-
-        $array = $Crontab->getCrontab($this->rsa);
-
-        $this->success($array);
-    }
-
-    public function update()
-    {
-        /** @var \App\Model\Admin\Crontab $Crontab */
-        $Crontab = model_admin('Crontab');
-        $row = $Crontab->where('id', $this->rsa['id'])->get();
-        if ($row) {
-            $status = $this->rsa['status'] ?? 1;
-            $row->update(['status' => $status]);
-        }
-        $this->success();
+        $this->writeJson(404, null, 'NOT FOUND');
+        return false;
     }
 }

@@ -548,6 +548,10 @@ if ( ! function_exists('verify_token')) {
                 . "\n请求IP：{$clientIp}" . ($region !== '' ? "（{$region}）" : '') . "\n{$jk} 参数：{$tokenStr}",
                 '疑似探测：token 参数类型非法'
             );
+            // 自动拉黑
+            if (function_exists('ip_hacker_add')) {
+                ip_hacker_add($clientIp, 'token_type', "path:{$path} {$jk}:" . mb_substr($tokenStr, 0, 500));
+            }
             throw new HttpParamException('token参数非法', Code::CODE_BAD_REQUEST);
         }
         if ( ! $key) {
