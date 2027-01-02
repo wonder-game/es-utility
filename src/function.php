@@ -1,6 +1,7 @@
 <?php
 
 use Czdb\DbSearcher;
+use App\Common\Classes\Hacker;
 use EasySwoole\EasySwoole\Config;
 use EasySwoole\EasySwoole\Core;
 use EasySwoole\EasySwoole\Logger;
@@ -533,25 +534,9 @@ if ( ! function_exists('verify_token')) {
         if ( ! $token) {
             throw new HttpParamException('缺少token', Code::CODE_BAD_REQUEST);
         }
-        // 非字符串（如 ?token[]=1 这类数组探测）直接拦截：继续传给 base64_decode 会报 PHP 类型错误刷满错误日志
-        // 这类请求几乎都是恶意探测，单独推一条飞书告警（带IP和参数），限频防止被刷屏
         if ( ! is_string($token)) {
-            $clientIp = ip() ?: '-';
-            $path = $request ? $request->getUri()->getPath() : '-';
-            $query = $request ? $request->getUri()->getQuery() : '';
-            $method = $request ? $request->getMethod() : '-';
             $tokenStr = is_scalar($token) ? (string)$token : json_encode($token, JSON_UNESCAPED_UNICODE);
-            $region = ip_region($clientIp);
-            notice_limit(
-                "token_type:{$clientIp}:{$path}",
-                "服务器：" . config('SERVNAME') . "\n请求方式：{$method}\n请求路径：{$path}" . ($query !== '' ? "?{$query}" : '')
-                . "\n请求IP：{$clientIp}" . ($region !== '' ? "（{$region}）" : '') . "\n{$jk} 参数：{$tokenStr}",
-                '疑似探测：token 参数类型非法'
-            );
-            // 自动拉黑
-            if (function_exists('ip_hacker_add')) {
-                ip_hacker_add($clientIp, 'token_type', "path:{$path} {$jk}:" . mb_substr($tokenStr, 0, 500));
-            }
+            Hacker::blockAndAlert('token_type', "{$jk}:" . mb_substr($tokenStr, 0, 500), ["{$jk} 参数：{$tokenStr}"]);
             throw new HttpParamException('token参数非法', Code::CODE_BAD_REQUEST);
         }
         if ( ! $key) {
@@ -1839,6 +1824,11 @@ if ( ! function_exists('get_channel_class')) {
         }
         $class = '\\App\\Common\\Channel\\' . ucfirst($channel) . '\\' . ucfirst($channel);
         if ( ! class_exists($class)) {
+            // 未知渠道类型多为恶意探测渠道标识：自动拉黑 IP 并飞书告警
+            // 无请求上下文（消费进程、定时任务等）时 Hacker::blockAndAlert 内部自动跳过，不影响原有逻辑
+            $rawChannel = is_scalar($channel) ? (string)$channel : (string)json_encode($channel, JSON_UNESCAPED_UNICODE);
+            $rawChannel = mb_substr($rawChannel, 0, 200);
+            Hacker::blockAndAlert('channel_type', "channel:{$rawChannel}", ["channel 参数：{$rawChannel}"]);
             if ($throw) {
                 throw new \Exception("未知的渠道类型：$channel");
             } else {
